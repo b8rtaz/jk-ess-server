@@ -7,6 +7,8 @@ import android.os.Build;
 import android.os.Bundle;
 import android.webkit.ConsoleMessage;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -21,14 +23,13 @@ import java.util.List;
 public class MainActivity extends AppCompatActivity {
     private static final int PERMISSION_REQ_CODE = 101;
     private WebView webView;
+    private boolean isPageLoaded = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-
         webView = new WebView(this);
         setContentView(webView);
-
         setupWebView();
         checkPermissionsAndStartService();
     }
@@ -40,8 +41,24 @@ public class MainActivity extends AppCompatActivity {
         ws.setDatabaseEnabled(true);
         ws.setDefaultTextEncodingName("UTF-8");
         ws.setAllowFileAccess(true);
+        // Wymuszamy brak cache, aby natychmiast widzieć nowe dane
+        ws.setCacheMode(WebSettings.LOAD_NO_CACHE);
 
-        webView.setWebViewClient(new WebViewClient());
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                // Jeśli serwer jeszcze wstaje, ponów próbę za 800ms
+                if (!isPageLoaded) {
+                    view.postDelayed(() -> view.loadUrl("http://127.0.0.1:8080/"), 800);
+                }
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                isPageLoaded = true;
+            }
+        });
+
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public boolean onConsoleMessage(ConsoleMessage consoleMessage) {
@@ -55,7 +72,7 @@ public class MainActivity extends AppCompatActivity {
     private void checkPermissionsAndStartService() {
         List<String> needed = new ArrayList<>();
 
-        // Uprawnienia Bluetooth dla Android 12, 13, 14 (Honor MagicOS 8)
+        // Uprawnienia Bluetooth dla Android 12, 13, 14
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) {
                 needed.add(Manifest.permission.BLUETOOTH_SCAN);
@@ -65,14 +82,14 @@ public class MainActivity extends AppCompatActivity {
             }
         }
 
-        // Uprawnienie do powiadomień dla Android 13, 14
+        // Uprawnienie do powiadomień dla Android 13, 14 (utrzymanie w tle)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 needed.add(Manifest.permission.POST_NOTIFICATIONS);
             }
         }
 
-        // Uprawnienie lokalizacji (niezbędne do skanowania BLE)
+        // Uprawnienie lokalizacji (niezbędne do skanowania BLE na wielu modelach)
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
             needed.add(Manifest.permission.ACCESS_FINE_LOCATION);
         }
@@ -101,11 +118,11 @@ public class MainActivity extends AppCompatActivity {
                 startService(service);
             }
         } catch (Exception e) {
-            e.printStackTrace();
+            android.util.Log.e("MainActivity", "Błąd startu BmsService", e);
         }
 
-        // Start panelu WWW po wystartowaniu serwera lokalnego
-        webView.postDelayed(() -> webView.loadUrl("http://127.0.0.1:8080/"), 1200);
+        // Ładowanie panelu
+        webView.postDelayed(() -> webView.loadUrl("http://127.0.0.1:8080/"), 1000);
     }
 
     @Override

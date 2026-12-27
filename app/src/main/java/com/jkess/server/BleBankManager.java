@@ -1,4 +1,4 @@
-﻿package com.jkess.server;
+package com.jkess.server;
 
 import android.bluetooth.*;
 import android.bluetooth.le.*;

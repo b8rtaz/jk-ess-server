@@ -1,4 +1,4 @@
-﻿package com.jkess.server;
+package com.jkess.server;
 
 import android.content.Context;
 import android.net.Uri;

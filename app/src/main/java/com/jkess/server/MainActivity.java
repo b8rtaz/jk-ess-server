@@ -1,4 +1,4 @@
-﻿package com.jkess.server;
+package com.jkess.server;
 
 import android.content.Intent;
 import android.os.Build;

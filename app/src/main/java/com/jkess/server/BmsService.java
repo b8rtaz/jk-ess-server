@@ -1,4 +1,4 @@
-﻿package com.jkess.server;
+package com.jkess.server;
 
 import android.app.Notification;
 import android.app.NotificationChannel;

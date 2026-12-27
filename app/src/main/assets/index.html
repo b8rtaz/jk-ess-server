@@ -40,6 +40,9 @@ canvas{width:100%;height:160px;background:#0f172a;border-radius:8px;display:bloc
 .cell{background:#0f172a;padding:8px;border-radius:6px;border:1px solid var(--border);text-align:center}
 .modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,0.7);align-items:center;justify-content:center;padding:14px;z-index:99}
 .modal-content{background:var(--card);border:1px solid var(--border);padding:20px;border-radius:12px;max-width:440px;width:100%}
+.vis-row{display:flex;gap:18px;margin-bottom:14px}
+.vis-row label{display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:600}
+.vis-row input{width:18px;height:18px}
 </style>
 </head>
 <body>
@@ -100,6 +103,13 @@ canvas{width:100%;height:160px;background:#0f172a;border-radius:8px;display:bloc
     <button class="btn-blue" onclick="startScan()" id="btnStartScan">Skanuj</button>
   </div>
   <div id="devList" style="max-height:220px;overflow-y:auto;margin-bottom:12px"></div>
+  <div style="font-weight:700;margin-bottom:8px" id="lblVisible">Widoczne banki</div>
+  <div class="vis-row">
+    <label><input type="checkbox" class="visBank" onchange="saveVisible()" checked> B1</label>
+    <label><input type="checkbox" class="visBank" onchange="saveVisible()" checked> B2</label>
+    <label><input type="checkbox" class="visBank" onchange="saveVisible()" checked> B3</label>
+    <label><input type="checkbox" class="visBank" onchange="saveVisible()" checked> B4</label>
+  </div>
   <button onclick="closeModal('modalBle')" id="btnCloseBle" style="width:100%">Zamknij</button>
 </div></div>
 <div class="modal" id="modalDonate"><div class="modal-content" style="text-align:center">
@@ -115,6 +125,7 @@ const T = {
     sum:"Suma", donate:"☕ Dotacja", donateHead:"☕ Wesprzyj Projekt",
     donateMsg:"Aplikacja jest w 100% darmowa i wolna od reklam. Jeśli jest dla Ciebie przydatna, możesz postawić kawę!",
     close:"Zamknij", scanHead:"Wybierz Bank i Połącz BLE", scanBtn:"Skanuj", scanningBtn:"⏳ Skanuję...",
+    visible:"Widoczne banki",
     standby:"Czuwanie", chg:"Ładowanie", dis:"Rozładowanie",
     v:"Napięcie", a:"Prąd", w:"Moc", d:"Delta Cell", tb:"Temp. Aku", tm:"Temp. MOS",
     chP:"Wykres Mocy (W)", chC:"Wykres Prądu (A)", showA:"Pokaż Prąd (A)", showW:"Pokaż Moc (W)",
@@ -126,6 +137,7 @@ const T = {
     sum:"Summary", donate:"☕ Donate", donateHead:"☕ Support the Project",
     donateMsg:"This app is 100% free and ad-free. If you find it useful, you can buy me a coffee!",
     close:"Close", scanHead:"Select Bank & Connect BLE", scanBtn:"Scan", scanningBtn:"⏳ Scanning...",
+    visible:"Visible banks",
     standby:"Standby", chg:"Charging", dis:"Discharging",
     v:"Voltage", a:"Current", w:"Power", d:"Cell Delta", tb:"Bat Temp", tm:"MOS Temp",
     chP:"Power Chart (W)", chC:"Current Chart (A)", showA:"Show Current (A)", showW:"Show Power (W)",
@@ -149,6 +161,7 @@ function applyLang(){
   document.getElementById('lblChart').innerText = chartMode === 'W' ? t.chP : t.chC;
   document.getElementById('btnChartMode').innerText = chartMode === 'W' ? t.showA : t.showW;
   document.getElementById('lblScanHead').innerText = t.scanHead;
+  document.getElementById('lblVisible').innerText = t.visible;
   const scanBtn = document.getElementById('btnStartScan');
   if(!scanBtn.disabled) scanBtn.innerText = t.scanBtn;
   document.getElementById('btnCloseBle').innerText = t.close;
@@ -176,18 +189,35 @@ function toggleChartMode(){
 }
 function openModal(id){ document.getElementById(id).style.display = 'flex'; }
 function closeModal(id){ document.getElementById(id).style.display = 'none'; }
+// Pokazywanie i ukrywanie zakładek B1-B4
+function applyVisible(){
+  const tabs = document.querySelectorAll('.tab');
+  document.querySelectorAll('.visBank').forEach((c, i) => {
+    tabs[i + 1].style.display = c.checked ? '' : 'none';
+    if(!c.checked && curTab === i) setTab(-1);
+  });
+}
+function saveVisible(){
+  applyVisible();
+  const v = [...document.querySelectorAll('.visBank')].map(c => c.checked);
+  try{ localStorage.setItem('visibleBanks', JSON.stringify(v)); }catch(e){}
+}
+function loadVisible(){
+  try{
+    const v = JSON.parse(localStorage.getItem('visibleBanks'));
+    if(v) document.querySelectorAll('.visBank').forEach((c, i) => { c.checked = v[i] !== false; });
+  }catch(e){}
+  applyVisible();
+}
 async function startScan(){
   const btn = document.getElementById('btnStartScan');
   const box = document.getElementById('devList');
   btn.disabled = true;
   btn.innerText = T[curLang].scanningBtn;
   box.innerHTML = `<div style="padding:14px;text-align:center;color:var(--muted)">${T[curLang].scan}</div>`;
-
   await fetch('/api/scan', { cache: 'no-store' });
-
   let attempts = 0;
   if(scanTimer) clearInterval(scanTimer);
-
   scanTimer = setInterval(async () => {
     attempts++;
     const found = await loadDevices();
@@ -207,7 +237,6 @@ async function loadDevices(){
     const list = await res.json();
     const box = document.getElementById('devList');
     if(!list || list.length === 0) return false;
-
     box.innerHTML = '';
     list.forEach(d => {
       const row = document.createElement('div');
@@ -234,36 +263,30 @@ function render(){
   applyLang();
   if(!lastData) return;
   const t = T[curLang];
-
   if(lastData.banks){
     lastData.banks.forEach((b, i) => {
       const dot = document.getElementById('dot' + i);
       if(dot) dot.className = 'dot' + (b.connected ? ' on' : '');
     });
   }
-
   let d = curTab < 0 ? lastData.summary : lastData.banks[curTab];
   if(!d) return;
-
   const soc = d.soc || 0;
   document.getElementById('socVal').innerText = soc + '%';
   const offset = 452 - (452 * (soc / 100));
   const bar = document.getElementById('dialBar');
   bar.style.strokeDashoffset = offset;
-
   const p = d.power || 0;
   const stateEl = document.getElementById('stateVal');
   if(p > 15){ stateEl.innerText = t.chg; stateEl.style.color = '#10b981'; bar.style.stroke = '#10b981'; }
   else if(p < -15){ stateEl.innerText = t.dis; stateEl.style.color = '#0ea5e9'; bar.style.stroke = '#0ea5e9'; }
   else { stateEl.innerText = t.standby; stateEl.style.color = '#94a3b8'; bar.style.stroke = '#64748b'; }
-
   document.getElementById('valV').innerText = (d.voltage || 0).toFixed(2) + ' V';
   document.getElementById('valA').innerText = (d.current || 0).toFixed(2) + ' A';
   document.getElementById('valW').innerText = Math.round(d.power || 0) + ' W';
   document.getElementById('valD').innerText = (d.delta || 0) + ' mV';
   document.getElementById('valTB').innerText = (d.tempBat || 0).toFixed(1) + ' °C';
   document.getElementById('valTM').innerText = (d.tempMos || 0).toFixed(1) + ' °C';
-
   if(curTab >= 0 && d.cells){
     document.getElementById('lblCells').innerText = d.name ? `${t.cells} — ${d.name}` : t.cells;
     const grid = document.getElementById('cellsGrid');
@@ -280,7 +303,6 @@ function drawChart(){
   const cv = document.getElementById('liveChart');
   const ctx = cv.getContext('2d');
   ctx.clearRect(0, 0, cv.width, cv.height);
-
   const midY = cv.height / 2;
   ctx.strokeStyle = '#334155';
   ctx.lineWidth = 1;
@@ -288,31 +310,26 @@ function drawChart(){
   ctx.moveTo(0, midY);
   ctx.lineTo(cv.width, midY);
   ctx.stroke();
-
   if(!lastData) return;
   const h = curTab < 0 ? lastData.history : (lastData.banks && lastData.banks[curTab] ? lastData.banks[curTab].history : null);
-
   if(!h || h.length < 2){
     ctx.fillStyle = '#64748b';
     ctx.font = '13px sans-serif';
     ctx.fillText(T[curLang].waitingChart, 14, midY - 10);
     return;
   }
-
   const vals = h.map(x => chartMode === 'W' ? x.p : x.c);
   const minScale = chartMode === 'W' ? 500 : 10;
   const max = Math.max(...vals.map(Math.abs), minScale);
   const unit = chartMode === 'W' ? 'W' : 'A';
   const padLeft = 58;
   const plotW = cv.width - padLeft - 10;
-
   // Etykiety skali osi Y
   ctx.fillStyle = '#94a3b8';
   ctx.font = '11px sans-serif';
   ctx.fillText('+' + Math.round(max) + ' ' + unit, 6, 16);
   ctx.fillText('0 ' + unit, 6, midY - 4);
   ctx.fillText('-' + Math.round(max) + ' ' + unit, 6, cv.height - 6);
-
   // Linia wykresu
   ctx.lineWidth = 2.5;
   ctx.strokeStyle = chartMode === 'W' ? '#10b981' : '#0ea5e9';
@@ -342,6 +359,7 @@ async function initServer(){
   }catch(e){}
 }
 applyLang();
+loadVisible();
 initServer();
 loop();
 </script>

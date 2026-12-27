@@ -38,7 +38,7 @@ public class BleBankManager {
     public static final UUID UUID_CHAR = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb");
     public static final UUID UUID_CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
-    // Ramka odpytująca JK02 (rozkaz 0x97 - wyślij wszystkie dane)
+    // Ramka odpytująca JK02 (rozkaz 0x97)
     private static final byte[] REQ_POLL_FRAME = new byte[]{
             (byte) 0xAA, (byte) 0x55, (byte) 0x90, (byte) 0xEB,
             (byte) 0x97, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -93,13 +93,13 @@ public class BleBankManager {
             }
         }
 
-        // Płynna pętla: co 350 ms odpytujemy kolejny bank (1.4 sekundy na pełny obieg 4 banków)
+        // Płynne odpytywanie kolejnego banku co 400 ms
         mainHandler.postDelayed(new Runnable() {
             @Override
             public void run() {
                 pollNextBank();
                 if (pollBankIndex == 0) recordHistory();
-                mainHandler.postDelayed(this, 350);
+                mainHandler.postDelayed(this, 400);
             }
         }, 1000);
     }
@@ -295,6 +295,7 @@ public class BleBankManager {
         System.arraycopy(chunk, 0, buf, len, chunk.length);
         len += chunk.length;
 
+        // Szukaj nagłówka: 55 AA EB 90
         int head = -1;
         for (int i = 0; i <= len - 4; i++) {
             if ((buf[i] & 0xFF) == 0x55 && (buf[i + 1] & 0xFF) == 0xAA &&
@@ -331,25 +332,44 @@ public class BleBankManager {
             streamLens[bankIdx] = 0;
         }
 
-        // Suma kontrolna musi być poprawna
+        // Suma kontrolna musi być zgodna
         if ((checkSum & 0xFF) == (frame[299] & 0xFF)) {
-            parsePbFrame(bankIdx, frame);
+            dispatchFrame(bankIdx, frame);
         }
     }
 
-    private void parsePbFrame(int idx, byte[] d) {
+    // Filtr ramek: rozróżnia telemetrię od informacji o urządzeniu
+    private void dispatchFrame(int bankIdx, byte[] d) {
+        // 1. Jeśli bajty 134-135 to litery 'J' i 'K' (0x4A i 0x4B), to ramka info - IGNORUJEMY ją w telemetrii!
+        if ((d[134] & 0xFF) == 0x4A && (d[135] & 0xFF) == 0x4B) {
+            return;
+        }
+
+        // 2. Prawdziwa telemetria: pierwsza cela MUSI mieć realne napięcie (1.5V do 4.5V)
+        int cell1Mv = ((d[41] & 0xFF) << 8) | (d[40] & 0xFF);
+        if (cell1Mv >= 1500 && cell1Mv <= 4500) {
+            parsePbTelemetry(bankIdx, d);
+        }
+    }
+
+    private void parsePbTelemetry(int idx, byte[] d) {
         BankData b = banks[idx];
 
-        // 1. Ogniwa 1-16 (bajt 40..71, Little Endian, w mV)
+        // 1. Napięcia ogniw 1-16 (od bajtu 40)
         double minV = 999.0;
         double maxV = 0.0;
+        double cellSum = 0.0;
+        int activeCells = 0;
+
         for (int i = 0; i < 16; i++) {
             int pos = 40 + (i * 2);
             int mv = ((d[pos + 1] & 0xFF) << 8) | (d[pos] & 0xFF);
             double cv = mv / 1000.0;
 
-            if (cv > 1.5 && cv < 4.5) {
+            if (cv >= 1.5 && cv <= 4.5) {
                 b.cells[i] = cv;
+                cellSum += cv;
+                activeCells++;
                 if (cv < minV) minV = cv;
                 if (cv > maxV) maxV = cv;
             } else {
@@ -359,15 +379,22 @@ public class BleBankManager {
 
         b.deltaMv = (maxV > minV && minV < 10.0) ? (int) Math.round((maxV - minV) * 1000.0) : 0;
 
-        // 2. Napięcie całkowite (bajt 118-119, skala 0.01V)
+        // 2. Napięcie całkowite (bajt 118-119)
         int rawV = ((d[119] & 0xFF) << 8) | (d[118] & 0xFF);
-        b.voltage = rawV / 100.0;
+        double v = rawV / 100.0;
 
-        // 3. Prąd całkowity (bajt 126-127, odporny na kod U2 i znak-moduł)
+        // Zabezpieczenie: jeśli napięcie z rejestru jest poza zakresem baterii, użyj sumy cel
+        if (v >= 35.0 && v <= 65.0) {
+            b.voltage = v;
+        } else if (activeCells >= 14) {
+            b.voltage = Math.round(cellSum * 100.0) / 100.0;
+        }
+
+        // 3. Prąd (bajt 126-127)
         int rawC = ((d[127] & 0xFF) << 8) | (d[126] & 0xFF);
         short signedC = (short) rawC;
         double c;
-        if (Math.abs(signedC * 0.01) < 350.0) {
+        if (Math.abs(signedC * 0.01) < 300.0) {
             c = signedC * 0.01;
         } else {
             int mag = rawC & 0x7FFF;
@@ -376,7 +403,7 @@ public class BleBankManager {
         b.current = Math.round(c * 100.0) / 100.0;
         b.power = Math.round(b.voltage * b.current * 10.0) / 10.0;
 
-        // 4. Stan naładowania SOC (bajt 141, alternatywnie 140)
+        // 4. Stan naładowania SOC (bajt 141 lub 140)
         int soc = d[141] & 0xFF;
         if (soc > 100 || soc == 0) {
             int altSoc = d[140] & 0xFF;
@@ -386,16 +413,20 @@ public class BleBankManager {
 
         // 5. Temperatury (bajt 130 Aku, bajt 134 MOS)
         int rawTB = ((d[131] & 0xFF) << 8) | (d[130] & 0xFF);
-        b.tempBat = parseTemp(rawTB);
+        b.tempBat = parseCleanTemp(rawTB);
 
         int rawTM = ((d[135] & 0xFF) << 8) | (d[134] & 0xFF);
-        b.tempMos = parseTemp(rawTM);
+        b.tempMos = parseCleanTemp(rawTM);
     }
 
-    private double parseTemp(int raw) {
-        if (raw > 1000) return raw / 10.0;
-        if (raw > 100) return -(raw - 100);
-        return raw;
+    private double parseCleanTemp(int raw) {
+        double t;
+        if (raw > 1000) t = raw / 10.0;
+        else if (raw > 100 && raw <= 200) t = -(raw - 100);
+        else t = raw;
+
+        if (t < -30.0 || t > 100.0) return 25.0; // Wartość domyślna przy błędzie odczytu
+        return Math.round(t * 10.0) / 10.0;
     }
 
     public synchronized String getStatusJson() {

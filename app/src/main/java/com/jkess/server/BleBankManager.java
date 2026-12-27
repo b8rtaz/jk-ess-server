@@ -1,524 +1,551 @@
 package com.jkess.server;
 
 import android.annotation.SuppressLint;
-import android.bluetooth.*;
-import android.bluetooth.le.*;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothGatt;
+import android.bluetooth.BluetoothGattCallback;
+import android.bluetooth.BluetoothGattCharacteristic;
+import android.bluetooth.BluetoothGattDescriptor;
+import android.bluetooth.BluetoothGattService;
+import android.bluetooth.BluetoothProfile;
+import android.bluetooth.BluetoothStatusCodes;
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 
-import java.util.*;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.UUID;
 
 @SuppressLint("MissingPermission")
 public class BleBankManager {
     private static final String TAG = "BleBankManager";
-    private static BleBankManager instance;
-    private final Context ctx;
-    private BluetoothAdapter adapter;
-    private BluetoothLeScanner scanner;
 
-    private final BankData[] banks = new BankData[4];
-    private final BluetoothGatt[] gatts = new BluetoothGatt[4];
-    private final boolean[] gattReady = new boolean[4];
-    private final byte[][] streamBuffers = new byte[4][2048];
-    private final int[] streamLens = new int[4];
-    private final byte[][] lastFrame02 = new byte[4][];
-    private final byte[][] lastFrame03 = new byte[4][];
-    private final int[] count02 = new int[4];
-    private final int[] count03 = new int[4];
-    private final String[] lastWriteStatus = new String[4];
+    // UUIDs JK BMS BLE
+    public static final UUID SERVICE_UUID = UUID.fromString("0000ffe0-0000-1000-8000-00805f9b34fb");
+    public static final UUID CHAR_UUID    = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb");
+    public static final UUID CCCD_UUID    = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
-    private final List<Map<String, String>> scanResults = new ArrayList<>();
-    private final List<HistoryPoint> history = new ArrayList<>();
-    private final SharedPreferences prefs;
+    // Kandydaci komend telemetrii do autodetekcji (JK02 seria PB)
+    private static final byte[] TELEMETRY_CANDIDATE_CMDS = new byte[] {
+            (byte) 0x98, // Główny kandydat telemetrii JK-PB
+            (byte) 0x92, // Alternatywny kod JK02
+            (byte) 0x91, 
+            (byte) 0x93, 
+            (byte) 0x94, 
+            (byte) 0x90, 
+            (byte) 0x02, 
+            (byte) 0x99
+    };
 
-    private boolean isScanning = false;
-    private ScanCallback activeScanCallback = null;
+    // Globalnie zablokowany kod komendy po udanym rozpoznaniu ramki 0x02
+    private static volatile Byte globalLockedTelemetryCmd = null;
+
+    private final Context context;
+    private final BluetoothAdapter bluetoothAdapter;
+    private final BankConnection[] banks = new BankConnection[4];
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private int pollBankIndex = 0;
 
-    public static final UUID UUID_SERVICE = UUID.fromString("0000ffe0-0000-1000-8000-00805f9b34fb");
-    public static final UUID UUID_CHAR = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb");
-    public static final UUID UUID_CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
-
-    // Rozkaz 0x95: Żądanie telemetrii LIVE (16 ogniw, V, I, SOC, Temp) - suma kontrolna 0x0F
-    private static final byte[] REQ_POLL_TELEMETRY = new byte[]{
-            (byte) 0xAA, (byte) 0x55, (byte) 0x90, (byte) 0xEB,
-            (byte) 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, (byte) 0x0F
-    };
-
-    // Rozkaz 0x97: Żądanie nazwy urządzenia i modelu - suma kontrolna 0x11
-    private static final byte[] REQ_POLL_DEVICE_INFO = new byte[]{
-            (byte) 0xAA, (byte) 0x55, (byte) 0x90, (byte) 0xEB,
-            (byte) 0x97, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, (byte) 0x11
-    };
-
-    public static class BankData {
-        public String name = "Brak";
-        public String mac = "";
-        public boolean connected = false;
-        public double voltage = 0.0;
-        public double current = 0.0;
-        public double power = 0.0;
-        public int soc = 0;
-        public int deltaMv = 0;
-        public double tempBat = 0.0;
-        public double tempMos = 0.0;
-        public double[] cells = new double[16];
-    }
-
-    public static class HistoryPoint {
-        public long time;
-        public double power;
-        public double current;
-        public HistoryPoint(long t, double p, double c) { time = t; power = p; current = c; }
-    }
-
-    private BleBankManager(Context context) {
-        this.ctx = context.getApplicationContext();
-        this.prefs = ctx.getSharedPreferences("jk_banks", Context.MODE_PRIVATE);
+    public BleBankManager(Context context, BluetoothAdapter adapter) {
+        this.context = context.getApplicationContext();
+        this.bluetoothAdapter = adapter;
         for (int i = 0; i < 4; i++) {
-            banks[i] = new BankData();
-            streamLens[i] = 0;
-            gattReady[i] = false;
-            lastWriteStatus[i] = "INIT";
+            banks[i] = new BankConnection(i);
         }
     }
 
-    public static synchronized BleBankManager getInstance(Context context) {
-        if (instance == null) instance = new BleBankManager(context);
-        return instance;
+    public void startBank(int bankIndex, String macAddress) {
+        if (bankIndex < 0 || bankIndex >= 4) return;
+        if (macAddress == null || macAddress.trim().isEmpty()) return;
+
+        // Kaskadowe uruchamianie połączeń co 400ms aby nie zablokować stosu Bluetooth
+        long startDelay = bankIndex * 400L;
+        mainHandler.postDelayed(() -> {
+            banks[bankIndex].setMacAddress(macAddress.trim());
+            banks[bankIndex].connect();
+        }, startDelay);
     }
 
-    public void init() {
-        BluetoothManager bm = (BluetoothManager) ctx.getSystemService(Context.BLUETOOTH_SERVICE);
-        if (bm != null) adapter = bm.getAdapter();
-        for (int i = 0; i < 4; i++) {
-            String mac = prefs.getString("mac_" + i, "");
-            String name = prefs.getString("name_" + i, "Bank " + (i + 1));
-            if (!mac.isEmpty()) connectBank(i, mac, name);
+    public void stopAll() {
+        mainHandler.removeCallbacksAndMessages(null);
+        for (BankConnection bank : banks) {
+            bank.disconnect();
         }
-        mainHandler.postDelayed(new Runnable() {
+    }
+
+    public BankData getBankData(int bankIndex) {
+        if (bankIndex < 0 || bankIndex >= 4) return new BankData(bankIndex);
+        return banks[bankIndex].getData();
+    }
+
+    public String getDebugReport() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("=== JK ESS SERVER BLE DIAGNOSTICS ===\n");
+        sb.append("Global Locked Telemetry Cmd: ")
+          .append(globalLockedTelemetryCmd != null ? String.format("0x%02X", globalLockedTelemetryCmd) : "AUTO-PROBING")
+          .append("\n\n");
+
+        for (int i = 0; i < 4; i++) {
+            sb.append(banks[i].getDebugInfo()).append("\n");
+        }
+        return sb.toString();
+    }
+
+    // Dynamiczny generator komend zapytania JK02 z obliczeniem sumy kontrolnej CRC
+    public static byte[] buildQueryCommand(byte cmdType) {
+        byte[] cmd = new byte[20];
+        cmd[0] = (byte) 0xAA;
+        cmd[1] = (byte) 0x55;
+        cmd[2] = (byte) 0x90;
+        cmd[3] = (byte) 0xEB;
+        cmd[4] = cmdType;
+        int sum = 0;
+        for (int i = 0; i < 19; i++) {
+            sum += (cmd[i] & 0xFF);
+        }
+        cmd[19] = (byte) (sum & 0xFF);
+        return cmd;
+    }
+
+    private class BankConnection {
+        private final int bankIndex;
+        private String macAddress = "";
+        private BluetoothGatt gatt;
+        private BluetoothGattCharacteristic notifyChar;
+        private final BankData bankData;
+
+        private boolean isConnecting = false;
+        private boolean isConnected = false;
+        private boolean gattReady = false;
+        private boolean isDeviceQueried = false;
+
+        private int candidateIndex = 0;
+        private byte lastSentCommand = (byte) 0x97;
+
+        private final byte[] frameBuffer = new byte[1024];
+        private int frameBufferLen = 0;
+
+        // Liczniki odebranych ramek
+        private int countFrame01 = 0;
+        private int countFrame02 = 0;
+        private int countFrame03 = 0;
+        private int countOtherFrames = 0;
+        private String lastWriteResult = "NONE";
+
+        private final byte[] lastFrame01 = new byte[300];
+        private final byte[] lastFrame02 = new byte[300];
+        private final byte[] lastFrame03 = new byte[300];
+
+        private final Runnable pollRunnable = new Runnable() {
             @Override
             public void run() {
-                pollNextBank();
-                if (pollBankIndex == 0) recordHistory();
-                mainHandler.postDelayed(this, 300);
+                if (isConnected && gattReady) {
+                    sendNextPoll();
+                }
+                // Cykl odpytywania co 2000 ms
+                mainHandler.postDelayed(this, 2000);
             }
-        }, 1000);
-    }
+        };
 
-    private void pollNextBank() {
-        int idx = pollBankIndex;
-        pollBankIndex = (pollBankIndex + 1) % 4;
-        BluetoothGatt gatt = gatts[idx];
-        if (gatt != null && banks[idx].connected && gattReady[idx]) {
-            sendBleCommand(idx, gatt, REQ_POLL_TELEMETRY);
+        public BankConnection(int bankIndex) {
+            this.bankIndex = bankIndex;
+            this.bankData = new BankData(bankIndex);
         }
-    }
 
-    private void sendBleCommand(int idx, BluetoothGatt gatt, byte[] cmd) {
-        if (gatt == null) return;
-        try {
-            BluetoothGattService s = gatt.getService(UUID_SERVICE);
-            if (s == null) {
-                lastWriteStatus[idx] = "ERR_NO_SERVICE";
+        public void setMacAddress(String mac) {
+            this.macAddress = mac;
+            this.bankData.macAddress = mac;
+        }
+
+        public BankData getData() {
+            return bankData;
+        }
+
+        public synchronized void connect() {
+            if (bluetoothAdapter == null || macAddress.isEmpty()) return;
+            disconnect();
+
+            isConnecting = true;
+            bankData.status = "CONNECTING";
+            Log.d(TAG, "Bank " + (bankIndex + 1) + " connecting to " + macAddress);
+
+            try {
+                BluetoothDevice device = bluetoothAdapter.getRemoteDevice(macAddress);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE);
+                } else {
+                    gatt = device.connectGatt(context, false, gattCallback);
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "Bank " + (bankIndex + 1) + " connect error: " + e.getMessage());
+                scheduleReconnect(5000);
+            }
+        }
+
+        public synchronized void disconnect() {
+            mainHandler.removeCallbacks(pollRunnable);
+            isConnected = false;
+            isConnecting = false;
+            gattReady = false;
+            isDeviceQueried = false;
+            notifyChar = null;
+            frameBufferLen = 0;
+
+            if (gatt != null) {
+                try {
+                    gatt.disconnect();
+                    gatt.close();
+                } catch (Exception ignored) {}
+                gatt = null;
+            }
+            bankData.status = "DISCONNECTED";
+        }
+
+        private void scheduleReconnect(long delayMs) {
+            mainHandler.postDelayed(() -> {
+                if (!isConnected && !macAddress.isEmpty()) {
+                    connect();
+                }
+            }, delayMs);
+        }
+
+        private void enableNotifications(BluetoothGatt g) {
+            if (g == null) return;
+            BluetoothGattService service = g.getService(SERVICE_UUID);
+            if (service == null) {
+                Log.e(TAG, "Bank " + (bankIndex + 1) + " Service FFE0 not found!");
                 return;
             }
-            BluetoothGattCharacteristic c = s.getCharacteristic(UUID_CHAR);
-            if (c == null) {
-                lastWriteStatus[idx] = "ERR_NO_CHAR";
+            notifyChar = service.getCharacteristic(CHAR_UUID);
+            if (notifyChar == null) {
+                Log.e(TAG, "Bank " + (bankIndex + 1) + " Char FFE1 not found!");
                 return;
             }
 
-            int prop = c.getProperties();
-            int writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE;
-            if ((prop & BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) == 0 &&
-                (prop & BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) {
-                writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT;
+            g.setCharacteristicNotification(notifyChar, true);
+            BluetoothGattDescriptor descriptor = notifyChar.getDescriptor(CCCD_UUID);
+            if (descriptor != null) {
+                boolean writeOk = false;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    int res = g.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                    writeOk = (res == BluetoothStatusCodes.SUCCESS);
+                } else {
+                    descriptor.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                    writeOk = g.writeDescriptor(descriptor);
+                }
+
+                if (!writeOk) {
+                    Log.w(TAG, "Bank " + (bankIndex + 1) + " writeDescriptor returned false, retrying in 300ms");
+                    mainHandler.postDelayed(() -> enableNotifications(g), 300);
+                }
             }
 
-            if (Build.VERSION.SDK_INT >= 33) {
-                int res = gatt.writeCharacteristic(c, cmd, writeType);
-                lastWriteStatus[idx] = "API33_RES_" + res;
+            // Safety timeout: jeśli onDescriptorWrite nie dotrze, odblokuj odpytywanie po 1.2s
+            mainHandler.postDelayed(() -> {
+                if (isConnected && !gattReady) {
+                    Log.i(TAG, "Bank " + (bankIndex + 1) + " Auto-ready timeout fallback activated");
+                    gattReady = true;
+                    startPollingLoop();
+                }
+            }, 1200);
+        }
+
+        private void startPollingLoop() {
+            mainHandler.removeCallbacks(pollRunnable);
+            // Przesunięcie fazowe odpytywania o 500ms między bankami
+            long startOffset = (bankIndex * 500L) + 200L;
+            mainHandler.postDelayed(pollRunnable, startOffset);
+        }
+
+        private void sendNextPoll() {
+            if (gatt == null || notifyChar == null || !gattReady) return;
+
+            byte cmdToSend;
+            if (!isDeviceQueried) {
+                // Krok 1: Jednorazowe pobranie nazwy i modelu (0x97 -> ramka 0x03)
+                cmdToSend = (byte) 0x97;
+                isDeviceQueried = true;
+            } else if (globalLockedTelemetryCmd != null) {
+                // Krok 2A: Użyj globalnie zablokowanego kodu telemetrii
+                cmdToSend = globalLockedTelemetryCmd;
             } else {
-                c.setValue(cmd);
-                c.setWriteType(writeType);
-                boolean ok = gatt.writeCharacteristic(c);
-                lastWriteStatus[idx] = ok ? "OK" : "ERR_WRITE";
+                // Krok 2B: Przetestuj kolejnego kandydata telemetrii
+                cmdToSend = TELEMETRY_CANDIDATE_CMDS[candidateIndex % TELEMETRY_CANDIDATE_CMDS.length];
+                candidateIndex++;
             }
-        } catch (Exception e) {
-            lastWriteStatus[idx] = "EXC: " + e.getMessage();
-        }
-    }
 
-    private synchronized void recordHistory() {
-        double pSum = 0, cSum = 0;
-        for (BankData b : banks) {
-            if (b.connected) { pSum += b.power; cSum += b.current; }
-        }
-        history.add(new HistoryPoint(System.currentTimeMillis(), pSum, cSum));
-        if (history.size() > 150) history.remove(0);
-    }
+            lastSentCommand = cmdToSend;
+            byte[] packet = buildQueryCommand(cmdToSend);
 
-    public synchronized void startScan() {
-        if (adapter == null || !adapter.isEnabled()) return;
-        scanner = adapter.getBluetoothLeScanner();
-        if (scanner == null) return;
-        stopScan();
-        synchronized (scanResults) { scanResults.clear(); }
-        isScanning = true;
-        ScanSettings settings = new ScanSettings.Builder()
-                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-                .build();
-        activeScanCallback = new ScanCallback() {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    int res = gatt.writeCharacteristic(notifyChar, packet, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
+                    lastWriteResult = "API33_RES_" + res;
+                } else {
+                    notifyChar.setValue(packet);
+                    notifyChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
+                    boolean ok = gatt.writeCharacteristic(notifyChar);
+                    lastWriteResult = ok ? "LEGACY_OK" : "LEGACY_FAIL";
+                }
+            } catch (Exception e) {
+                lastWriteResult = "ERR_" + e.getMessage();
+            }
+        }
+
+        private final BluetoothGattCallback gattCallback = new BluetoothGattCallback() {
             @Override
-            public void onScanResult(int callbackType, ScanResult result) {
-                BluetoothDevice dev = result.getDevice();
-                if (dev == null || dev.getAddress() == null) return;
-                String mac = dev.getAddress();
-                String name = dev.getName();
-                ScanRecord record = result.getScanRecord();
-                if ((name == null || name.isEmpty()) && record != null) name = record.getDeviceName();
-                if (name == null || name.isEmpty()) name = "JK-BMS [" + mac.substring(Math.max(0, mac.length() - 5)) + "]";
-                synchronized (scanResults) {
-                    boolean found = false;
-                    for (Map<String, String> item : scanResults) {
-                        if (mac.equalsIgnoreCase(item.get("mac"))) {
-                            item.put("rssi", String.valueOf(result.getRssi()));
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found) {
-                        Map<String, String> m = new HashMap<>();
-                        m.put("name", name);
-                        m.put("mac", mac);
-                        m.put("rssi", String.valueOf(result.getRssi()));
-                        scanResults.add(m);
-                    }
+            public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    isConnected = true;
+                    isConnecting = false;
+                    gattReady = false;
+                    isDeviceQueried = false;
+                    bankData.status = "CONNECTED";
+                    Log.d(TAG, "Bank " + (bankIndex + 1) + " connected. Discovering services...");
+                    g.discoverServices();
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    isConnected = false;
+                    isConnecting = false;
+                    gattReady = false;
+                    bankData.status = "DISCONNECTED";
+                    Log.w(TAG, "Bank " + (bankIndex + 1) + " disconnected. Scheduling reconnect...");
+                    scheduleReconnect(3000);
+                }
+            }
+
+            @Override
+            public void onServicesDiscovered(BluetoothGatt g, int status) {
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    enableNotifications(g);
+                }
+            }
+
+            @Override
+            public void onDescriptorWrite(BluetoothGatt g, BluetoothGattDescriptor descriptor, int status) {
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    Log.d(TAG, "Bank " + (bankIndex + 1) + " Notifications enabled successfully.");
+                    gattReady = true;
+                    startPollingLoop();
+                }
+            }
+
+            @Override
+            public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic ch) {
+                byte[] data = ch.getValue();
+                if (data != null && data.length > 0) {
+                    onDataReceived(data);
+                }
+            }
+
+            // Android 13+
+            public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic ch, byte[] value) {
+                if (value != null && value.length > 0) {
+                    onDataReceived(value);
                 }
             }
         };
-        scanner.startScan(null, settings, activeScanCallback);
-        mainHandler.postDelayed(this::stopScan, 8000);
-    }
 
-    public synchronized void stopScan() {
-        if (scanner != null && isScanning && activeScanCallback != null) {
-            try { scanner.stopScan(activeScanCallback); } catch (Exception ignored) {}
-            isScanning = false;
-            activeScanCallback = null;
-        }
-    }
-
-    public void connectBank(int index, String mac, String name) {
-        if (index < 0 || index >= 4 || adapter == null || mac == null || mac.isEmpty()) return;
-        stopScan();
-        mainHandler.post(() -> {
-            disconnectBank(index);
-            banks[index].mac = mac;
-            banks[index].name = (name != null && !name.isEmpty()) ? name : "Bank " + (index + 1);
-            prefs.edit().putString("mac_" + index, mac).putString("name_" + index, banks[index].name).apply();
-            try {
-                BluetoothDevice device = adapter.getRemoteDevice(mac);
-                gatts[index] = device.connectGatt(ctx, false, new BluetoothGattCallback() {
-                    @Override
-                    public void onConnectionStateChange(BluetoothGatt gatt, int status, int newState) {
-                        if (newState == BluetoothProfile.STATE_CONNECTED) {
-                            banks[index].connected = true;
-                            mainHandler.postDelayed(() -> {
-                                boolean req = false;
-                                try { req = gatt.requestMtu(512); } catch (Exception ignored) {}
-                                if (!req) gatt.discoverServices();
-                            }, 300);
-                        } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                            banks[index].connected = false;
-                            gattReady[index] = false;
-                            streamLens[index] = 0;
-                        }
-                    }
-
-                    @Override
-                    public void onMtuChanged(BluetoothGatt gatt, int mtu, int status) {
-                        mainHandler.postDelayed(() -> {
-                            try { gatt.discoverServices(); } catch (Exception ignored) {}
-                        }, 250);
-                    }
-
-                    @Override
-                    public void onServicesDiscovered(BluetoothGatt gatt, int status) {
-                        if (status != BluetoothGatt.GATT_SUCCESS) return;
-                        BluetoothGattService s = gatt.getService(UUID_SERVICE);
-                        if (s == null) return;
-                        BluetoothGattCharacteristic c = s.getCharacteristic(UUID_CHAR);
-                        if (c == null) return;
-                        
-                        gatt.setCharacteristicNotification(c, true);
-                        BluetoothGattDescriptor d = c.getDescriptor(UUID_CCCD);
-                        if (d != null) {
-                            d.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
-                            if (Build.VERSION.SDK_INT >= 33) {
-                                gatt.writeDescriptor(d, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
-                            } else {
-                                gatt.writeDescriptor(d);
-                            }
-                        }
-                    }
-
-                    @Override
-                    public void onDescriptorWrite(BluetoothGatt gatt, BluetoothGattDescriptor descriptor, int status) {
-                        if (status == BluetoothGatt.GATT_SUCCESS) {
-                            gattReady[index] = true;
-                            // 1. Najpierw pobieramy nazwę urządzenia
-                            sendBleCommand(index, gatt, REQ_POLL_DEVICE_INFO);
-                            // 2. Następnie rozpoczynamy odpytywanie o telemetrię
-                            mainHandler.postDelayed(() -> sendBleCommand(index, gatt, REQ_POLL_TELEMETRY), 300);
-                        }
-                    }
-
-                    @Override
-                    public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic ch) {
-                        byte[] val = ch.getValue();
-                        if (val != null) processIncomingChunk(index, val);
-                    }
-
-                    @Override
-                    public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic ch, byte[] val) {
-                        if (val != null) processIncomingChunk(index, val);
-                    }
-                }, BluetoothDevice.TRANSPORT_LE);
-            } catch (Exception e) {
-                Log.e(TAG, "Blad GATT Bank " + index, e);
+        private synchronized void onDataReceived(byte[] chunk) {
+            if (frameBufferLen + chunk.length > frameBuffer.length) {
+                frameBufferLen = 0;
             }
-        });
-    }
 
-    public void disconnectBank(int index) {
-        if (gatts[index] != null) {
-            try { gatts[index].disconnect(); gatts[index].close(); } catch (Exception ignored) {}
-            gatts[index] = null;
-        }
-        banks[index].connected = false;
-        gattReady[index] = false;
-        streamLens[index] = 0;
-    }
+            System.arraycopy(chunk, 0, frameBuffer, frameBufferLen, chunk.length);
+            frameBufferLen += chunk.length;
 
-    private synchronized void processIncomingChunk(int bankIdx, byte[] chunk) {
-        byte[] buf = streamBuffers[bankIdx];
-        int len = streamLens[bankIdx];
-        if (len + chunk.length > buf.length) len = 0;
-        System.arraycopy(chunk, 0, buf, len, chunk.length);
-        len += chunk.length;
+            // Szukaj nagłówka ramki odpowiedzi: 55 AA EB 90
+            while (frameBufferLen >= 300) {
+                int headerIdx = -1;
+                for (int i = 0; i <= frameBufferLen - 4; i++) {
+                    if ((frameBuffer[i] & 0xFF) == 0x55 &&
+                        (frameBuffer[i + 1] & 0xFF) == 0xAA &&
+                        (frameBuffer[i + 2] & 0xFF) == 0xEB &&
+                        (frameBuffer[i + 3] & 0xFF) == 0x90) {
+                        headerIdx = i;
+                        break;
+                    }
+                }
 
-        int head = -1;
-        for (int i = 0; i <= len - 4; i++) {
-            if ((buf[i] & 0xFF) == 0x55 && (buf[i + 1] & 0xFF) == 0xAA &&
-                (buf[i + 2] & 0xFF) == 0xEB && (buf[i + 3] & 0xFF) == 0x90) {
-                head = i;
-                break;
+                if (headerIdx == -1) {
+                    frameBufferLen = 0;
+                    break;
+                }
+
+                if (headerIdx > 0) {
+                    System.arraycopy(frameBuffer, headerIdx, frameBuffer, 0, frameBufferLen - headerIdx);
+                    frameBufferLen -= headerIdx;
+                }
+
+                if (frameBufferLen < 300) {
+                    break; // Poczekaj na resztę pakietu
+                }
+
+                byte[] fullFrame = new byte[300];
+                System.arraycopy(frameBuffer, 0, fullFrame, 0, 300);
+
+                System.arraycopy(frameBuffer, 300, frameBuffer, 0, frameBufferLen - 300);
+                frameBufferLen -= 300;
+
+                process300ByteFrame(fullFrame);
             }
         }
 
-        if (head < 0) {
-            if (len > 500) len = 0;
-            streamLens[bankIdx] = len;
-            return;
-        }
+        private void process300ByteFrame(byte[] frame) {
+            int frameType = frame[4] & 0xFF;
 
-        if (len - head < 300) {
-            streamLens[bankIdx] = len;
-            return;
-        }
+            if (frameType == 0x02) {
+                // === RAMKA 0x02: TELEMETRIA OGNIW, PRĄD, NAPIĘCIE, SOC, TEMPERATURY ===
+                countFrame02++;
+                System.arraycopy(frame, 0, lastFrame02, 0, 300);
 
-        byte[] frame = new byte[300];
-        System.arraycopy(buf, head, frame, 0, 300);
-        int rem = len - (head + 300);
-        if (rem > 0) {
-            System.arraycopy(buf, head + 300, buf, 0, rem);
-            streamLens[bankIdx] = rem;
-        } else {
-            streamLens[bankIdx] = 0;
-        }
+                // Zablokuj komendę sukcesu dla wszystkich banków
+                if (globalLockedTelemetryCmd == null) {
+                    globalLockedTelemetryCmd = lastSentCommand;
+                    Log.i(TAG, "Bank " + (bankIndex + 1) + " SUCCESS! Locked telemetry command to 0x" +
+                            String.format("%02X", globalLockedTelemetryCmd));
+                }
 
-        parseFrameJKPB(bankIdx, frame);
-    }
+                parseTelemetryFrame02(frame);
 
-    // ===== DEKODER RAMEK JK PB =====
-    private void parseFrameJKPB(int idx, byte[] d) {
-        BankData b = banks[idx];
-        int frameType = d[4] & 0xFF;
+            } else if (frameType == 0x03) {
+                // === RAMKA 0x03: INFORMACJE O URZĄDZENIU (NAZWA, MODEL) ===
+                countFrame03++;
+                System.arraycopy(frame, 0, lastFrame03, 0, 300);
+                parseDeviceInfoFrame03(frame);
 
-        // Ramka 0x03: Informacje o urządzeniu i nazwa magazynu
-        if (frameType == 0x03) {
-            count03[idx]++;
-            lastFrame03[idx] = d;
-            StringBuilder sb = new StringBuilder();
-            for (int p = 48; p < 64 && p < d.length; p++) {
-                if (d[p] == 0) break;
-                if (d[p] >= 32 && d[p] <= 126) sb.append((char) d[p]);
+            } else if (frameType == 0x01) {
+                // === RAMKA 0x01: PROGI ZABEZPIECZEŃ / USTAWIENIA ===
+                countFrame01++;
+                System.arraycopy(frame, 0, lastFrame01, 0, 300);
+
+            } else {
+                countOtherFrames++;
             }
-            String autoName = sb.toString().trim();
-            if (!autoName.isEmpty() && (b.name.startsWith("Bank") || b.name.equals("Brak"))) {
-                b.name = autoName;
-                prefs.edit().putString("name_" + idx, autoName).apply();
-            }
-            return;
         }
 
-        // Ramka 0x02: Pomiary telemetryczne LIVE (ogniwa, prąd, moc, SOC, temperatury)
-        if (frameType == 0x02) {
-            count02[idx]++;
-            lastFrame02[idx] = d;
+        private void parseTelemetryFrame02(byte[] frame) {
+            // 1. Napięcia ogniw 1..16 (od bajtu 6, po 2 bajty na ogniwo, uint16 mV Little Endian)
+            double sumVolts = 0.0;
+            int validCells = 0;
+            int minMv = 99999;
+            int maxMv = 0;
 
-            // 1. Napięcia ogniw 1..16 (od bajtu 6, Little Endian, mV)
-            double minV = 999.0, maxV = 0.0, sumV = 0.0;
             for (int i = 0; i < 16; i++) {
-                int p = 6 + (i * 2);
-                int mv = (d[p] & 0xFF) | ((d[p + 1] & 0xFF) << 8);
-                // Fallback na Big Endian jeśli wartości byłyby odwrócone
-                if (mv < 1800 || mv > 4400) {
-                    mv = ((d[p] & 0xFF) << 8) | (d[p + 1] & 0xFF);
-                }
-                double v = mv / 1000.0;
-                b.cells[i] = v;
-                if (v >= 1.8 && v <= 4.5) {
-                    sumV += v;
-                    if (v < minV) minV = v;
-                    if (v > maxV) maxV = v;
-                }
-            }
+                int offset = 6 + (i * 2);
+                int mv = (frame[offset] & 0xFF) | ((frame[offset + 1] & 0xFF) << 8);
 
-            // 2. Napięcie całkowite i Delta
-            if (sumV > 20.0) {
-                b.voltage = Math.round(sumV * 100.0) / 100.0;
-            }
-            b.deltaMv = (maxV >= minV && minV < 10.0) ? (int) Math.round((maxV - minV) * 1000.0) : 0;
-
-            // 3. SOC (Stan naładowania %) - bajt 141
-            int rawSoc = d[141] & 0xFF;
-            if (rawSoc <= 100) {
-                b.soc = rawSoc;
-            }
-
-            // 4. Prąd (A) i Moc (W) - bajty 126..129 (int32 Little Endian ze znakiem)
-            int rawI = (d[126] & 0xFF) | ((d[127] & 0xFF) << 8) | ((d[128] & 0xFF) << 16) | ((d[129] & 0xFF) << 24);
-            double currentA = rawI / 1000.0;
-            if (Math.abs(currentA) > 400.0) {
-                currentA = rawI / 100.0;
-            }
-            if (Math.abs(currentA) < 0.08) currentA = 0.0;
-            b.current = Math.round(currentA * 100.0) / 100.0;
-            b.power = Math.round(b.voltage * b.current * 10.0) / 10.0;
-
-            // 5. Temperatury (MOS i AKU)
-            int tMosRaw = (short) ((d[130] & 0xFF) | ((d[131] & 0xFF) << 8));
-            int tBatRaw = (short) ((d[132] & 0xFF) | ((d[133] & 0xFF) << 8));
-            b.tempMos = (tMosRaw > -400 && tMosRaw < 1200) ? (tMosRaw / 10.0) : 0.0;
-            b.tempBat = (tBatRaw > -400 && tBatRaw < 1200) ? (tBatRaw / 10.0) : 0.0;
-        }
-    }
-
-    public synchronized String getDebugText() {
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < 4; i++) {
-            sb.append("=== BANK ").append(i + 1).append(" (").append(banks[i].name).append(") ===\n");
-            sb.append("GATT Ready: ").append(gattReady[i])
-              .append(" | Last Write: ").append(lastWriteStatus[i])
-              .append(" | Frames: [0x02]=").append(count02[i])
-              .append(" [0x03]=").append(count03[i]).append("\n");
-            sb.append("V=").append(banks[i].voltage)
-              .append(" I=").append(banks[i].current)
-              .append(" SOC=").append(banks[i].soc)
-              .append(" delta=").append(banks[i].deltaMv)
-              .append(" tBat=").append(banks[i].tempBat)
-              .append(" tMos=").append(banks[i].tempMos).append("\n\n");
-
-            if (lastFrame02[i] != null) {
-                sb.append("--- OSTATNIA RAMKA 0x02 (POMIARY TELEMETRII LIVE) ---\n");
-                byte[] f = lastFrame02[i];
-                for (int r = 0; r < 300; r += 16) {
-                    sb.append(String.format(Locale.US, "%03d:", r));
-                    for (int c = 0; c < 16 && r + c < 300; c++) {
-                        sb.append(String.format(Locale.US, " %02X", f[r + c]));
+                // Fallback Big Endian jeśli wartości wychodzą poza zakres 1.0V - 5.0V
+                if (mv < 1000 || mv > 5000) {
+                    int mvBe = ((frame[offset] & 0xFF) << 8) | (frame[offset + 1] & 0xFF);
+                    if (mvBe >= 2000 && mvBe <= 4500) {
+                        mv = mvBe;
                     }
-                    sb.append("\n");
+                }
+
+                if (mv >= 1000 && mv <= 5000) {
+                    double v = mv / 1000.0;
+                    bankData.cellVoltages[i] = v;
+                    sumVolts += v;
+                    validCells++;
+                    if (mv < minMv) minMv = mv;
+                    if (mv > maxMv) maxMv = mv;
+                } else {
+                    bankData.cellVoltages[i] = 0.0;
+                }
+            }
+
+            bankData.cellCount = validCells > 0 ? validCells : 16;
+            bankData.voltage = Math.round(sumVolts * 100.0) / 100.0;
+            bankData.deltaMv = (maxMv >= minMv && minMv > 0) ? (maxMv - minMv) : 0;
+
+            // 2. Prąd (Bajty 126..129, int32 Little Endian)
+            int rawCurrent = (frame[126] & 0xFF) |
+                    ((frame[127] & 0xFF) << 8) |
+                    ((frame[128] & 0xFF) << 16) |
+                    ((frame[129] & 0xFF) << 24);
+
+            double currentA = (Math.abs(rawCurrent) > 50000) ? (rawCurrent / 1000.0) : (rawCurrent / 100.0);
+            bankData.current = Math.round(currentA * 10.0) / 10.0;
+            bankData.power = Math.round(bankData.voltage * bankData.current);
+
+            // 3. Temperatury (int16 Little Endian, 0.1 °C)
+            short rawMos = (short) ((frame[130] & 0xFF) | ((frame[131] & 0xFF) << 8));
+            short rawT1  = (short) ((frame[132] & 0xFF) | ((frame[133] & 0xFF) << 8));
+            short rawT2  = (short) ((frame[134] & 0xFF) | ((frame[135] & 0xFF) << 8));
+
+            bankData.tempMos = (rawMos > -400 && rawMos < 1200) ? (rawMos / 10.0) : 0.0;
+            bankData.tempBattery = (rawT1 > -400 && rawT1 < 1200) ? (rawT1 / 10.0) : 0.0;
+
+            // 4. SOC (Bajt 141, uint8 0..100%)
+            int soc = frame[141] & 0xFF;
+            bankData.soc = Math.min(soc, 100);
+
+            bankData.lastUpdated = System.currentTimeMillis();
+            bankData.status = "ACTIVE";
+        }
+
+        private void parseDeviceInfoFrame03(byte[] frame) {
+            try {
+                // Model urządzenia (od bajtu 6, do 16 znaków ASCII)
+                String model = extractAscii(frame, 6, 16);
+                if (!model.isEmpty()) {
+                    bankData.model = model;
+                }
+
+                // Nazwa własna akumulatora (od bajtu 48, do 16 znaków ASCII)
+                String name = extractAscii(frame, 48, 16);
+                if (name.isEmpty()) {
+                    name = extractAscii(frame, 32, 20);
+                }
+                if (!name.isEmpty()) {
+                    bankData.name = name;
+                }
+            } catch (Exception ignored) {}
+        }
+
+        private String extractAscii(byte[] data, int offset, int maxLen) {
+            int end = offset;
+            while (end < offset + maxLen && end < data.length && data[end] != 0 && data[end] >= 32 && data[end] <= 126) {
+                end++;
+            }
+            if (end > offset) {
+                return new String(data, offset, end - offset, StandardCharsets.US_ASCII).trim();
+            }
+            return "";
+        }
+
+        public String getDebugInfo() {
+            StringBuilder sb = new StringBuilder();
+            sb.append(String.format("=== BANK %d (%s) ===\n", bankIndex + 1, bankData.name.isEmpty() ? macAddress : bankData.name));
+            sb.append(String.format("Status: %s | MAC: %s | Model: %s\n", bankData.status, macAddress, bankData.model));
+            sb.append(String.format("GATT Ready: %b | Last Write: %s | Last Sent: 0x%02X\n", gattReady, lastWriteResult, lastSentCommand));
+            sb.append(String.format("Frames: [0x01]=%d [0x02]=%d [0x03]=%d [other]=%d\n", countFrame01, countFrame02, countFrame03, countOtherFrames));
+            sb.append(String.format("V=%.2f I=%.1f P=%.0f SOC=%d%% delta=%dmV tBat=%.1f tMos=%.1f\n",
+                    bankData.voltage, bankData.current, bankData.power, bankData.soc, bankData.deltaMv, bankData.tempBattery, bankData.tempMos));
+
+            if (countFrame02 > 0) {
+                sb.append("--- OSTATNIA RAMKA 0x02 (TELEMETRIA - HEX) ---\n");
+                sb.append(formatHexDump(lastFrame02));
+            } else if (countFrame03 > 0) {
+                sb.append("--- OSTATNIA RAMKA 0x03 (DANE URZĄDZENIA - HEX) ---\n");
+                sb.append(formatHexDump(lastFrame03));
+            }
+            return sb.toString();
+        }
+
+        private String formatHexDump(byte[] data) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < data.length; i += 16) {
+                sb.append(String.format("%03d: ", i));
+                for (int j = 0; j < 16 && (i + j) < data.length; j++) {
+                    sb.append(String.format("%02X ", data[i + j]));
                 }
                 sb.append("\n");
             }
-
-            if (lastFrame03[i] != null) {
-                sb.append("--- OSTATNIA RAMKA 0x03 (DANE URZĄDZENIA) ---\n");
-                byte[] f = lastFrame03[i];
-                for (int r = 0; r < 300; r += 16) {
-                    sb.append(String.format(Locale.US, "%03d:", r));
-                    for (int c = 0; c < 16 && r + c < 300; c++) {
-                        sb.append(String.format(Locale.US, " %02X", f[r + c]));
-                    }
-                    sb.append("\n");
-                }
-                sb.append("\n");
-            }
+            return sb.toString();
         }
-        if (sb.length() == 0) sb.append("Brak ramek.");
-        return sb.toString();
-    }
-
-    public synchronized String getStatusJson() {
-        StringBuilder sb = new StringBuilder("{");
-        double sumV = 0, sumI = 0, sumP = 0;
-        int active = 0, sumSoc = 0;
-        sb.append("\"banks\":[");
-        for (int i = 0; i < 4; i++) {
-            BankData b = banks[i];
-            if (i > 0) sb.append(",");
-            sb.append(String.format(Locale.US,
-                "{\"idx\":%d,\"name\":\"%s\",\"mac\":\"%s\",\"connected\":%b,\"voltage\":%.2f,\"current\":%.2f,\"power\":%.1f,\"soc\":%d,\"delta\":%d,\"tempBat\":%.1f,\"tempMos\":%.1f,\"cells\":[",
-                i, b.name, b.mac, b.connected, b.voltage, b.current, b.power, b.soc, b.deltaMv, b.tempBat, b.tempMos
-            ));
-            for (int c = 0; c < 16; c++) {
-                if (c > 0) sb.append(",");
-                sb.append(String.format(Locale.US, "%.3f", b.cells[c]));
-            }
-            sb.append("]}");
-            if (b.connected && b.voltage > 10.0) {
-                sumV = Math.max(sumV, b.voltage);
-                sumI += b.current;
-                sumP += b.power;
-                sumSoc += b.soc;
-                active++;
-            }
-        }
-        sb.append("],");
-        int avgSoc = active > 0 ? (sumSoc / active) : 0;
-        sb.append(String.format(Locale.US, "\"summary\":{\"voltage\":%.2f,\"current\":%.2f,\"power\":%.1f,\"soc\":%d,\"active\":%d},", sumV, sumI, sumP, avgSoc, active));
-        sb.append("\"history\":[");
-        for (int i = 0; i < history.size(); i++) {
-            if (i > 0) sb.append(",");
-            HistoryPoint hp = history.get(i);
-            sb.append(String.format(Locale.US, "{\"t\":%d,\"p\":%.1f,\"c\":%.2f}", hp.time, hp.power, hp.current));
-        }
-        sb.append("]}");
-        return sb.toString();
-    }
-
-    public synchronized String getScanResultsJson() {
-        StringBuilder sb = new StringBuilder("[");
-        synchronized (scanResults) {
-            for (int i = 0; i < scanResults.size(); i++) {
-                if (i > 0) sb.append(",");
-                Map<String, String> m = scanResults.get(i);
-                sb.append(String.format(Locale.US, "{\"name\":\"%s\",\"mac\":\"%s\",\"rssi\":%s}", m.get("name"), m.get("mac"), m.get("rssi")));
-            }
-        }
-        sb.append("]");
-        return sb.toString();
     }
 }

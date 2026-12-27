@@ -17,8 +17,10 @@ button:hover{background:#2d3748}
 .btn-blue{background:#0284c7;border:none;color:#fff}
 .btn-amber{background:#d97706;border:none;color:#fff}
 .tabs{display:flex;gap:8px;margin-bottom:14px;overflow-x:auto;padding-bottom:4px}
-.tab{flex:1;text-align:center;padding:10px;background:var(--card);border-radius:8px;border:1px solid var(--border);cursor:pointer;font-weight:700;font-size:0.9rem;min-width:70px}
+.tab{flex:1;text-align:center;padding:10px;background:var(--card);border-radius:8px;border:1px solid var(--border);cursor:pointer;font-weight:700;font-size:0.9rem;min-width:75px;display:flex;align-items:center;justify-content:center;gap:5px}
 .tab.active{background:#0284c7;border-color:#38bdf8}
+.dot{width:8px;height:8px;border-radius:50%;background:#64748b;display:inline-block}
+.dot.on{background:var(--green)}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;margin-bottom:14px}
 .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px}
 .dial-box{display:flex;flex-direction:column;align-items:center;justify-content:center;position:relative}
@@ -51,10 +53,10 @@ canvas{width:100%;height:160px;background:#0f172a;border-radius:8px;display:bloc
 </header>
 <div class="tabs">
   <div class="tab active" onclick="setTab(-1)" id="tabSum">Suma</div>
-  <div class="tab" onclick="setTab(0)">B1</div>
-  <div class="tab" onclick="setTab(1)">B2</div>
-  <div class="tab" onclick="setTab(2)">B3</div>
-  <div class="tab" onclick="setTab(3)">B4</div>
+  <div class="tab" onclick="setTab(0)"><span class="dot" id="dot0"></span> B1</div>
+  <div class="tab" onclick="setTab(1)"><span class="dot" id="dot1"></span> B2</div>
+  <div class="tab" onclick="setTab(2)"><span class="dot" id="dot2"></span> B3</div>
+  <div class="tab" onclick="setTab(3)"><span class="dot" id="dot3"></span> B4</div>
 </div>
 <div class="grid">
   <div class="card dial-box">
@@ -109,7 +111,7 @@ canvas{width:100%;height:160px;background:#0f172a;border-radius:8px;display:bloc
 <script>
 let curTab = -1, curLang = 'pl', chartMode = 'W', lastData = null, scanTimer = null;
 const T = {
-  pl:{standby:"Czuwanie",chg:"Ładowanie",dis:"Rozładowanie",v:"Napięcie",a:"Prąd",w:"Moc",d:"Delta Cell",tb:"Temp. Aku",tm:"Temp. MOS",chP:"Wykres Mocy (W)",chC:"Wykres Prądu (A)",showA:"Pokaż Prąd (A)",showW:"Pokaż Moc (W)",cells:"Napięcia Ogniw 1-16",scan:"Skanuję BLE...",conn:"Połącz",noDev:"Nie znaleziono urządzeń. Upewnij się, że GPS i Bluetooth są włączone."},
+  pl:{standby:"Czuwanie",chg:"Ładowanie",dis:"Rozładowanie",v:"Napięcie",a:"Prąd",w:"Moc",d:"Delta Cell",tb:"Temp. Aku",tm:"Temp. MOS",chP:"Wykres Mocy (W)",chC:"Wykres Prądu (A)",showA:"Pokaż Prąd (A)",showW:"Pokaż Moc (W)",cells:"Napięcia Ogniw 1-16",scan:"Skanuję BLE...",conn:"Połącz",noDev:"Nie znaleziono urządzeń. Włącz GPS i Bluetooth."},
   en:{standby:"Standby",chg:"Charging",dis:"Discharging",v:"Voltage",a:"Current",w:"Power",d:"Cell Delta",tb:"Bat Temp",tm:"MOS Temp",chP:"Power Chart (W)",chC:"Current Chart (A)",showA:"Show Current (A)",showW:"Show Power (W)",cells:"Cell Voltages 1-16",scan:"Scanning BLE...",conn:"Connect",noDev:"No devices found. Ensure GPS and Bluetooth are ON."}
 };
 function toggleLang(){
@@ -147,7 +149,7 @@ async function startScan(){
   scanTimer = setInterval(async () => {
     attempts++;
     const found = await loadDevices();
-    if(attempts >= 5){
+    if(attempts >= 6){
       clearInterval(scanTimer);
       btn.disabled = false;
       btn.innerText = curLang === 'pl' ? 'Skanuj' : 'Scan';
@@ -155,7 +157,7 @@ async function startScan(){
         box.innerHTML = `<div style="padding:12px;text-align:center;color:var(--amber);font-size:0.85rem">${T[curLang].noDev}</div>`;
       }
     }
-  }, 1500);
+  }, 1200);
 }
 
 async function loadDevices(){
@@ -174,6 +176,7 @@ async function loadDevices(){
       btn.className = 'btn-blue';
       btn.innerText = T[curLang].conn;
       btn.onclick = async () => {
+        btn.innerText = "⏳...";
         const b = document.getElementById('selBank').value;
         await fetch(`/api/connect?bank=${b}&mac=${encodeURIComponent(d.mac)}&name=${encodeURIComponent(d.name)}`);
         closeModal('modalBle');
@@ -197,6 +200,15 @@ function render(){
   document.getElementById('lblTB').innerText = t.tb;
   document.getElementById('lblTM').innerText = t.tm;
   document.getElementById('lblCells').innerText = t.cells;
+
+  // Aktualizacja kropek statusu B1..B4
+  if(lastData.banks){
+    lastData.banks.forEach((b, i) => {
+      const dot = document.getElementById('dot' + i);
+      if(dot) dot.className = 'dot' + (b.connected ? ' on' : '');
+    });
+  }
+
   let d = curTab < 0 ? lastData.summary : lastData.banks[curTab];
   if(!d) return;
   const soc = d.soc || 0;
@@ -259,7 +271,7 @@ async function loop(){
     render();
     drawChart();
   }catch(e){}
-  setTimeout(loop, 1500);
+  setTimeout(loop, 1200);
 }
 
 async function initServer(){

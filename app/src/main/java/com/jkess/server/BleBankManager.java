@@ -38,7 +38,7 @@ public class BleBankManager {
     public static final UUID UUID_CHAR = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb");
     public static final UUID UUID_CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
-    // Ramka odpytująca JK02 (rozkaz 0x97)
+    // Ramka odpytująca JK02 (rozkaz 0x97 - wyślij wszystkie dane)
     private static final byte[] REQ_POLL_FRAME = new byte[]{
             (byte) 0xAA, (byte) 0x55, (byte) 0x90, (byte) 0xEB,
             (byte) 0x97, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -93,7 +93,7 @@ public class BleBankManager {
             }
         }
 
-        // Płynna pętla odpytująca: jeden bank co 350 ms zamiast wszystkich naraz
+        // Płynna pętla: co 350 ms odpytujemy kolejny bank (1.4 sekundy na pełny obieg 4 banków)
         mainHandler.postDelayed(new Runnable() {
             @Override
             public void run() {
@@ -224,7 +224,6 @@ public class BleBankManager {
                     public void onConnectionStateChange(BluetoothGatt gatt, int status, int newState) {
                         if (newState == BluetoothProfile.STATE_CONNECTED) {
                             banks[index].connected = true;
-                            // 1. Zażądaj MTU 512, aby odbierać całe ramki 300B bez szatkowania
                             mainHandler.postDelayed(() -> gatt.requestMtu(512), 200);
                         } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                             banks[index].connected = false;
@@ -234,7 +233,6 @@ public class BleBankManager {
 
                     @Override
                     public void onMtuChanged(BluetoothGatt gatt, int mtu, int status) {
-                        // 2. Odkryj serwisy dopiero po ustaleniu MTU
                         mainHandler.postDelayed(gatt::discoverServices, 200);
                     }
 
@@ -288,19 +286,15 @@ public class BleBankManager {
         streamLens[index] = 0;
     }
 
-    // Stabilny montaż ramki 300B z weryfikacją sumy kontrolnej
     private synchronized void processIncomingChunk(int bankIdx, byte[] chunk) {
         byte[] buf = streamBuffers[bankIdx];
         int len = streamLens[bankIdx];
 
-        if (len + chunk.length > buf.length) {
-            len = 0; // Ochrona przed przepełnieniem
-        }
+        if (len + chunk.length > buf.length) len = 0;
 
         System.arraycopy(chunk, 0, buf, len, chunk.length);
         len += chunk.length;
 
-        // Szukaj nagłówka: 55 AA EB 90
         int head = -1;
         for (int i = 0; i <= len - 4; i++) {
             if ((buf[i] & 0xFF) == 0x55 && (buf[i + 1] & 0xFF) == 0xAA &&
@@ -321,7 +315,6 @@ public class BleBankManager {
             return;
         }
 
-        // Mamy pełne 300 bajtów - sprawdzamy sumę kontrolną
         byte[] frame = new byte[300];
         System.arraycopy(buf, head, frame, 0, 300);
 
@@ -330,7 +323,6 @@ public class BleBankManager {
             checkSum += (frame[i] & 0xFF);
         }
 
-        // Przesuń resztę danych na początek bufora
         int rem = len - (head + 300);
         if (rem > 0) {
             System.arraycopy(buf, head + 300, buf, 0, rem);
@@ -339,17 +331,16 @@ public class BleBankManager {
             streamLens[bankIdx] = 0;
         }
 
-        // Jeśli suma kontrolna się zgadza - parsujemy czyste dane!
+        // Suma kontrolna musi być poprawna
         if ((checkSum & 0xFF) == (frame[299] & 0xFF)) {
             parsePbFrame(bankIdx, frame);
         }
     }
 
-    // Prawdziwe parsowanie ramek JK-PB (PB-100, PB-150, PB-200)
     private void parsePbFrame(int idx, byte[] d) {
         BankData b = banks[idx];
 
-        // 1. Napięcia ogniw 1-16 (w serii PB zawsze od bajtu 40, Little Endian, mV)
+        // 1. Ogniwa 1-16 (bajt 40..71, Little Endian, w mV)
         double minV = 999.0;
         double maxV = 0.0;
         for (int i = 0; i < 16; i++) {
@@ -357,7 +348,7 @@ public class BleBankManager {
             int mv = ((d[pos + 1] & 0xFF) << 8) | (d[pos] & 0xFF);
             double cv = mv / 1000.0;
 
-            if (cv > 1.5 && cv < 4.5) { // Prawidłowe napięcie ogniwa LiFePO4
+            if (cv > 1.5 && cv < 4.5) {
                 b.cells[i] = cv;
                 if (cv < minV) minV = cv;
                 if (cv > maxV) maxV = cv;
@@ -368,25 +359,43 @@ public class BleBankManager {
 
         b.deltaMv = (maxV > minV && minV < 10.0) ? (int) Math.round((maxV - minV) * 1000.0) : 0;
 
-        // 2. Napięcie całkowite baterii (Bajt 118-119, skala 0.01V)
+        // 2. Napięcie całkowite (bajt 118-119, skala 0.01V)
         int rawV = ((d[119] & 0xFF) << 8) | (d[118] & 0xFF);
         b.voltage = rawV / 100.0;
 
-        // 3. Prąd całkowity (Bajt 126-127, signed short, skala 0.01A)
-        short rawC = (short) (((d[127] & 0xFF) << 8) | (d[126] & 0xFF));
-        b.current = rawC / 100.0;
+        // 3. Prąd całkowity (bajt 126-127, odporny na kod U2 i znak-moduł)
+        int rawC = ((d[127] & 0xFF) << 8) | (d[126] & 0xFF);
+        short signedC = (short) rawC;
+        double c;
+        if (Math.abs(signedC * 0.01) < 350.0) {
+            c = signedC * 0.01;
+        } else {
+            int mag = rawC & 0x7FFF;
+            c = ((rawC & 0x8000) != 0 ? -mag : mag) * 0.01;
+        }
+        b.current = Math.round(c * 100.0) / 100.0;
         b.power = Math.round(b.voltage * b.current * 10.0) / 10.0;
 
-        // 4. Stan naładowania SOC (Bajt 141)
-        b.soc = d[141] & 0xFF;
-        if (b.soc > 100) b.soc = 100;
+        // 4. Stan naładowania SOC (bajt 141, alternatywnie 140)
+        int soc = d[141] & 0xFF;
+        if (soc > 100 || soc == 0) {
+            int altSoc = d[140] & 0xFF;
+            if (altSoc <= 100 && altSoc > 0) soc = altSoc;
+        }
+        b.soc = Math.min(100, Math.max(0, soc));
 
-        // 5. Temperatury (Bajt 130 Aku, Bajt 134 MOS)
-        short rawTB = (short) (((d[131] & 0xFF) << 8) | (d[130] & 0xFF));
-        b.tempBat = rawTB > 150 ? (rawTB / 10.0) : rawTB;
+        // 5. Temperatury (bajt 130 Aku, bajt 134 MOS)
+        int rawTB = ((d[131] & 0xFF) << 8) | (d[130] & 0xFF);
+        b.tempBat = parseTemp(rawTB);
 
-        short rawTM = (short) (((d[135] & 0xFF) << 8) | (d[134] & 0xFF));
-        b.tempMos = rawTM > 150 ? (rawTM / 10.0) : rawTM;
+        int rawTM = ((d[135] & 0xFF) << 8) | (d[134] & 0xFF);
+        b.tempMos = parseTemp(rawTM);
+    }
+
+    private double parseTemp(int raw) {
+        if (raw > 1000) return raw / 10.0;
+        if (raw > 100) return -(raw - 100);
+        return raw;
     }
 
     public synchronized String getStatusJson() {

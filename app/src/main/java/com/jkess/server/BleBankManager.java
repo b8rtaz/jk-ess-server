@@ -22,10 +22,13 @@ public class BleBankManager {
 
     private final BankData[] banks = new BankData[4];
     private final BluetoothGatt[] gatts = new BluetoothGatt[4];
+    private final boolean[] gattReady = new boolean[4];
     private final byte[][] streamBuffers = new byte[4][2048];
     private final int[] streamLens = new int[4];
     private final byte[][] lastFrames = new byte[4][];
-    private final int[] frameCounts = new int[4];
+    private final int[] count02 = new int[4];
+    private final int[] count03 = new int[4];
+    private final String[] lastWriteStatus = new String[4];
 
     private final List<Map<String, String>> scanResults = new ArrayList<>();
     private final List<HistoryPoint> history = new ArrayList<>();
@@ -40,7 +43,7 @@ public class BleBankManager {
     public static final UUID UUID_CHAR = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb");
     public static final UUID UUID_CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
-    // Rozkaz 0x96 - Żądanie odczytu danych telemetrycznych (Live Cells, V, I, SOC, Temp)
+    // Rozkaz 0x96: Żądanie telemetrii live (ogniwa 1-16, V, I, SOC, Temp)
     private static final byte[] REQ_POLL_TELEMETRY = new byte[]{
             (byte) 0xAA, (byte) 0x55, (byte) 0x90, (byte) 0xEB,
             (byte) 0x96, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -75,6 +78,8 @@ public class BleBankManager {
         for (int i = 0; i < 4; i++) {
             banks[i] = new BankData();
             streamLens[i] = 0;
+            gattReady[i] = false;
+            lastWriteStatus[i] = "INIT";
         }
     }
 
@@ -96,7 +101,7 @@ public class BleBankManager {
             public void run() {
                 pollNextBank();
                 if (pollBankIndex == 0) recordHistory();
-                mainHandler.postDelayed(this, 300);
+                mainHandler.postDelayed(this, 350);
             }
         }, 1000);
     }
@@ -105,29 +110,44 @@ public class BleBankManager {
         int idx = pollBankIndex;
         pollBankIndex = (pollBankIndex + 1) % 4;
         BluetoothGatt gatt = gatts[idx];
-        if (gatt != null && banks[idx].connected) {
-            sendBleCommand(gatt, REQ_POLL_TELEMETRY);
+        if (gatt != null && banks[idx].connected && gattReady[idx]) {
+            sendBleCommand(idx, gatt, REQ_POLL_TELEMETRY);
         }
     }
 
-    private void sendBleCommand(BluetoothGatt gatt, byte[] cmd) {
+    private void sendBleCommand(int idx, BluetoothGatt gatt, byte[] cmd) {
         if (gatt == null) return;
         try {
             BluetoothGattService s = gatt.getService(UUID_SERVICE);
-            if (s == null) return;
+            if (s == null) {
+                lastWriteStatus[idx] = "ERR_NO_SERVICE";
+                return;
+            }
             BluetoothGattCharacteristic c = s.getCharacteristic(UUID_CHAR);
-            if (c == null) return;
+            if (c == null) {
+                lastWriteStatus[idx] = "ERR_NO_CHAR";
+                return;
+            }
 
-            // WYMUSZENIE TRYBU BEZ ODPOWIEDZI (NO_RESPONSE) JAK W WEB BLUETOOTH
-            c.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
+            int prop = c.getProperties();
+            int writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE;
+            if ((prop & BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) == 0 &&
+                (prop & BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) {
+                writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT;
+            }
 
             if (Build.VERSION.SDK_INT >= 33) {
-                gatt.writeCharacteristic(c, cmd, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
+                int res = gatt.writeCharacteristic(c, cmd, writeType);
+                lastWriteStatus[idx] = "API33_RES_" + res;
             } else {
                 c.setValue(cmd);
-                gatt.writeCharacteristic(c);
+                c.setWriteType(writeType);
+                boolean ok = gatt.writeCharacteristic(c);
+                lastWriteStatus[idx] = ok ? "OK" : "ERR_WRITE";
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            lastWriteStatus[idx] = "EXC: " + e.getMessage();
+        }
     }
 
     private synchronized void recordHistory() {
@@ -209,9 +229,10 @@ public class BleBankManager {
                                 boolean req = false;
                                 try { req = gatt.requestMtu(512); } catch (Exception ignored) {}
                                 if (!req) gatt.discoverServices();
-                            }, 250);
+                            }, 300);
                         } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                             banks[index].connected = false;
+                            gattReady[index] = false;
                             streamLens[index] = 0;
                         }
                     }
@@ -220,7 +241,7 @@ public class BleBankManager {
                     public void onMtuChanged(BluetoothGatt gatt, int mtu, int status) {
                         mainHandler.postDelayed(() -> {
                             try { gatt.discoverServices(); } catch (Exception ignored) {}
-                        }, 200);
+                        }, 250);
                     }
 
                     @Override
@@ -245,8 +266,11 @@ public class BleBankManager {
 
                     @Override
                     public void onDescriptorWrite(BluetoothGatt gatt, BluetoothGattDescriptor descriptor, int status) {
-                        // Natychmiast po włączeniu powiadomień zaczynamy pytać o telemetrię
-                        mainHandler.postDelayed(() -> sendBleCommand(gatt, REQ_POLL_TELEMETRY), 150);
+                        if (status == BluetoothGatt.GATT_SUCCESS) {
+                            gattReady[index] = true;
+                            // Od razu po pomyślnej subskrypcji żądamy telemetrii
+                            mainHandler.postDelayed(() -> sendBleCommand(index, gatt, REQ_POLL_TELEMETRY), 200);
+                        }
                     }
 
                     @Override
@@ -272,6 +296,7 @@ public class BleBankManager {
             gatts[index] = null;
         }
         banks[index].connected = false;
+        gattReady[index] = false;
         streamLens[index] = 0;
     }
 
@@ -313,7 +338,6 @@ public class BleBankManager {
         }
 
         lastFrames[bankIdx] = frame;
-        frameCounts[bankIdx]++;
         parseFrameJKPB(bankIdx, frame);
     }
 
@@ -324,6 +348,7 @@ public class BleBankManager {
 
         // Ramka 0x03: Nazwa i info o urządzeniu
         if (frameType == 0x03) {
+            count03[idx]++;
             StringBuilder sb = new StringBuilder();
             for (int p = 48; p < 64 && p < d.length; p++) {
                 if (d[p] == 0) break;
@@ -339,6 +364,8 @@ public class BleBankManager {
 
         // Ramka 0x02 lub 0x01: Pomiary telemetryczne
         if (frameType == 0x02 || frameType == 0x01) {
+            count02[idx]++;
+
             // 1. Napięcia ogniw 1..16 (od bajtu 6, Little Endian, mV)
             double minV = 999.0, maxV = 0.0, sumV = 0.0;
             for (int i = 0; i < 16; i++) {
@@ -365,7 +392,7 @@ public class BleBankManager {
                 b.soc = rawSoc;
             }
 
-            // 4. Prąd (A) i Moc (W) - bajty 126..129 (int32 Little Endian)
+            // 4. Prąd (A) i Moc (W) - bajty 126..129 (int32 Little Endian ze znakiem)
             int rawI = (d[126] & 0xFF) | ((d[127] & 0xFF) << 8) | ((d[128] & 0xFF) << 16) | ((d[129] & 0xFF) << 24);
             double currentA = rawI / 1000.0;
             if (Math.abs(currentA) > 400.0) {
@@ -389,8 +416,11 @@ public class BleBankManager {
             byte[] f = lastFrames[i];
             if (f == null) continue;
             sb.append("=== BANK ").append(i + 1).append(" (").append(banks[i].name).append(") ===\n");
-            sb.append("Ramka: typ=0x").append(String.format("%02X", f[4]))
-              .append(" | V=").append(banks[i].voltage)
+            sb.append("GATT Ready: ").append(gattReady[i])
+              .append(" | Last Write: ").append(lastWriteStatus[i])
+              .append(" | Frames: [0x02]=").append(count02[i])
+              .append(" [0x03]=").append(count03[i]).append("\n");
+            sb.append("V=").append(banks[i].voltage)
               .append(" I=").append(banks[i].current)
               .append(" SOC=").append(banks[i].soc)
               .append(" delta=").append(banks[i].deltaMv)

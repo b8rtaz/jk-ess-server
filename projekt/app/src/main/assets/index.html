@@ -1,0 +1,269 @@
+﻿<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>JK BMS ESS Monitor</title>
+<style>
+:root{--bg:#0f172a;--card:#1e293b;--text:#f8fafc;--muted:#94a3b8;--green:#10b981;--blue:#0ea5e9;--amber:#f59e0b;--red:#ef4444;--border:#334155}
+*{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+body{background:var(--bg);color:var(--text);padding:14px;max-width:1100px;margin:auto}
+header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid var(--border)}
+.logo{font-size:1.25rem;font-weight:700;color:var(--blue);display:flex;align-items:center;gap:8px}
+.badge{background:#0369a1;color:#fff;font-size:0.75rem;padding:3px 8px;border-radius:12px}
+.actions{display:flex;gap:8px;align-items:center}
+button{background:var(--card);color:var(--text);border:1px solid var(--border);padding:7px 12px;border-radius:8px;cursor:pointer;font-size:0.85rem;font-weight:600}
+button:hover{background:#2d3748}
+.btn-blue{background:#0284c7;border:none}
+.btn-amber{background:#d97706;border:none}
+.tabs{display:flex;gap:8px;margin-bottom:14px;overflow-x:auto;padding-bottom:4px}
+.tab{flex:1;text-align:center;padding:10px;background:var(--card);border-radius:8px;border:1px solid var(--border);cursor:pointer;font-weight:700;font-size:0.9rem;min-width:70px}
+.tab.active{background:#0284c7;border-color:#38bdf8}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;margin-bottom:14px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px}
+.dial-box{display:flex;flex-direction:column;align-items:center;justify-content:center;position:relative}
+svg.dial{width:190px;height:190px;transform:rotate(-90deg)}
+.dial-bg{fill:none;stroke:#334155;stroke-width:14}
+.dial-bar{fill:none;stroke:var(--green);stroke-width:14;stroke-linecap:round;stroke-dasharray:502;stroke-dashoffset:125;transition:stroke-dashoffset .5s,stroke .3s}
+.dial-center{position:absolute;display:flex;flex-direction:column;align-items:center;justify-content:center}
+.dial-val{font-size:2.4rem;font-weight:800}
+.dial-state{font-size:0.85rem;color:var(--muted);font-weight:600}
+.stats-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.stat{background:#0f172a;padding:10px;border-radius:8px;border:1px solid var(--border)}
+.stat-lbl{font-size:0.75rem;color:var(--muted)}
+.stat-val{font-size:1.2rem;font-weight:700;margin-top:2px}
+.chart-box{margin-top:14px}
+canvas{width:100%;height:160px;background:#0f172a;border-radius:8px;display:block}
+.cells{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:8px;margin-top:10px}
+.cell{background:#0f172a;padding:8px;border-radius:6px;border:1px solid var(--border);text-align:center}
+.modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,0.7);align-items:center;justify-content:center;padding:14px;z-index:99}
+.modal-content{background:var(--card);border:1px solid var(--border);padding:20px;border-radius:12px;max-width:440px;width:100%}
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">âš¡ JK ESS Server <span class="badge" id="ipBadge">http://...</span></div>
+  <div class="actions">
+    <button onclick="toggleLang()" id="btnLang">EN</button>
+    <button class="btn-blue" onclick="openModal('modalBle')" id="btnBle">Bluetooth</button>
+    <button class="btn-amber" onclick="openModal('modalDonate')" id="btnDonate">â˜• Dotacja</button>
+  </div>
+</header>
+
+<div class="tabs">
+  <div class="tab active" onclick="setTab(-1)" id="tabSum">Suma</div>
+  <div class="tab" onclick="setTab(0)">B1</div>
+  <div class="tab" onclick="setTab(1)">B2</div>
+  <div class="tab" onclick="setTab(2)">B3</div>
+  <div class="tab" onclick="setTab(3)">B4</div>
+</div>
+
+<div class="grid">
+  <div class="card dial-box">
+    <svg class="dial" viewBox="0 0 180 180">
+      <circle class="dial-bg" cx="90" cy="90" r="72" />
+      <circle class="dial-bar" id="dialBar" cx="90" cy="90" r="72" />
+    </svg>
+    <div class="dial-center">
+      <div class="dial-val" id="socVal">0%</div>
+      <div class="dial-state" id="stateVal">Czuwanie</div>
+    </div>
+  </div>
+  <div class="card">
+    <div class="stats-grid">
+      <div class="stat"><div class="stat-lbl" id="lblV">NapiÄ™cie</div><div class="stat-val" id="valV">0.00 V</div></div>
+      <div class="stat"><div class="stat-lbl" id="lblA">PrÄ…d</div><div class="stat-val" id="valA">0.00 A</div></div>
+      <div class="stat"><div class="stat-lbl" id="lblW">Moc</div><div class="stat-val" id="valW">0 W</div></div>
+      <div class="stat"><div class="stat-lbl" id="lblD">Delta Cell</div><div class="stat-val" id="valD">0 mV</div></div>
+      <div class="stat"><div class="stat-lbl" id="lblTB">Temp. Aku</div><div class="stat-val" id="valTB">0 Â°C</div></div>
+      <div class="stat"><div class="stat-lbl" id="lblTM">Temp. MOS</div><div class="stat-val" id="valTM">0 Â°C</div></div>
+    </div>
+  </div>
+</div>
+
+<div class="card chart-box">
+  <div style="display:flex;justify-content:space-between;margin-bottom:8px">
+    <span style="font-weight:700" id="lblChart">Wykres Mocy (W)</span>
+    <button onclick="toggleChartMode()" id="btnChartMode">PokaÅ¼ PrÄ…d (A)</button>
+  </div>
+  <canvas id="liveChart" width="800" height="180"></canvas>
+</div>
+
+<div class="card" id="cellsBox" style="margin-top:14px;display:none">
+  <div style="font-weight:700;margin-bottom:8px" id="lblCells">NapiÄ™cia Ogniw 1-16</div>
+  <div class="cells" id="cellsGrid"></div>
+</div>
+
+<div class="modal" id="modalBle"><div class="modal-content">
+  <h3 style="margin-bottom:10px" id="lblScanHead">Wybierz Bank i PoÅ‚Ä…cz BLE</h3>
+  <div style="display:flex;gap:8px;margin-bottom:12px">
+    <select id="selBank" style="flex:1;background:#0f172a;color:#fff;padding:8px;border-radius:6px;border:1px solid var(--border)">
+      <option value="0">Bank 1</option><option value="1">Bank 2</option><option value="2">Bank 3</option><option value="3">Bank 4</option>
+    </select>
+    <button class="btn-blue" onclick="startScan()" id="btnStartScan">Skanuj</button>
+  </div>
+  <div id="devList" style="max-height:180px;overflow-y:auto;margin-bottom:12px"></div>
+  <button onclick="closeModal('modalBle')" style="width:100%">Zamknij</button>
+</div></div>
+
+<div class="modal" id="modalDonate"><div class="modal-content" style="text-align:center">
+  <h3 style="margin-bottom:8px">â˜• Wesprzyj Projekt</h3>
+  <p style="color:var(--muted);font-size:0.85rem;margin-bottom:14px" id="msgDonate">Aplikacja jest w 100% darmowa i wolna od reklam. JeÅ›li jest dla Ciebie przydatna, moÅ¼esz postawiÄ‡ kawÄ™!</p>
+  <div style="background:#0f172a;padding:10px;border-radius:8px;border:1px solid var(--border);margin-bottom:14px;font-weight:700">b8rtaz@gmail.com</div>
+  <button onclick="closeModal('modalDonate')" style="width:100%">Zamknij</button>
+</div></div>
+
+<script>
+let curTab = -1, curLang = 'pl', chartMode = 'W', lastData = null;
+const T = {
+  pl:{standby:"Czuwanie",chg:"Åadowanie",dis:"RozÅ‚adowanie",v:"NapiÄ™cie",a:"PrÄ…d",w:"Moc",d:"Delta Cell",tb:"Temp. Aku",tm:"Temp. MOS",chP:"Wykres Mocy (W)",chC:"Wykres PrÄ…du (A)",showA:"PokaÅ¼ PrÄ…d (A)",showW:"PokaÅ¼ Moc (W)",cells:"NapiÄ™cia Ogniw 1-16",scan:"Skanuj...",conn:"PoÅ‚Ä…cz"},
+  en:{standby:"Standby",chg:"Charging",dis:"Discharging",v:"Voltage",a:"Current",w:"Power",d:"Cell Delta",tb:"Bat Temp",tm:"MOS Temp",chP:"Power Chart (W)",chC:"Current Chart (A)",showA:"Show Current (A)",showW:"Show Power (W)",cells:"Cell Voltages 1-16",scan:"Scanning...",conn:"Connect"}
+};
+
+function toggleLang(){
+  curLang = curLang === 'pl' ? 'en' : 'pl';
+  document.getElementById('btnLang').innerText = curLang === 'pl' ? 'EN' : 'PL';
+  render();
+}
+
+function setTab(idx){
+  curTab = idx;
+  document.querySelectorAll('.tab').forEach((t, i) => t.classList.toggle('active', (i - 1) === idx));
+  document.getElementById('cellsBox').style.display = idx >= 0 ? 'block' : 'none';
+  render();
+}
+
+function toggleChartMode(){
+  chartMode = chartMode === 'W' ? 'A' : 'W';
+  document.getElementById('btnChartMode').innerText = chartMode === 'W' ? T[curLang].showA : T[curLang].showW;
+  document.getElementById('lblChart').innerText = chartMode === 'W' ? T[curLang].chP : T[curLang].chC;
+  drawChart();
+}
+
+function openModal(id){ document.getElementById(id).style.display = 'flex'; }
+function closeModal(id){ document.getElementById(id).style.display = 'none'; }
+
+async function startScan(){
+  document.getElementById('devList').innerHTML = '<div style="padding:10px;text-align:center">' + T[curLang].scan + '</div>';
+  await fetch('/api/scan');
+  setTimeout(loadDevices, 3000);
+}
+
+async function loadDevices(){
+  const res = await fetch('/api/scan_results');
+  const list = await res.json();
+  const box = document.getElementById('devList');
+  box.innerHTML = '';
+  list.forEach(d => {
+    const row = document.createElement('div');
+    row.style = 'display:flex;justify-content:space-between;align-items:center;padding:8px;border-bottom:1px solid #334155';
+    row.innerHTML = `<div><b>${d.name}</b><br><small style="color:#94a3b8">${d.mac}</small></div>`;
+    const btn = document.createElement('button');
+    btn.className = 'btn-blue';
+    btn.innerText = T[curLang].conn;
+    btn.onclick = async () => {
+      const b = document.getElementById('selBank').value;
+      await fetch(`/api/connect?bank=${b}&mac=${encodeURIComponent(d.mac)}&name=${encodeURIComponent(d.name)}`);
+      closeModal('modalBle');
+    };
+    row.appendChild(btn);
+    box.appendChild(row);
+  });
+}
+
+function render(){
+  if(!lastData) return;
+  const t = T[curLang];
+  document.getElementById('lblV').innerText = t.v;
+  document.getElementById('lblA').innerText = t.a;
+  document.getElementById('lblW').innerText = t.w;
+  document.getElementById('lblD').innerText = t.d;
+  document.getElementById('lblTB').innerText = t.tb;
+  document.getElementById('lblTM').innerText = t.tm;
+  document.getElementById('lblCells').innerText = t.cells;
+
+  let d = curTab < 0 ? lastData.summary : lastData.banks[curTab];
+  if(!d) return;
+
+  const soc = d.soc || 0;
+  document.getElementById('socVal').innerText = soc + '%';
+  const offset = 452 - (452 * (soc / 100));
+  const bar = document.getElementById('dialBar');
+  bar.style.strokeDashoffset = offset;
+
+  const p = d.power || 0;
+  const stateEl = document.getElementById('stateVal');
+  if(p > 15){ stateEl.innerText = t.chg; stateEl.style.color = '#10b981'; bar.style.stroke = '#10b981'; }
+  else if(p < -15){ stateEl.innerText = t.dis; stateEl.style.color = '#0ea5e9'; bar.style.stroke = '#0ea5e9'; }
+  else { stateEl.innerText = t.standby; stateEl.style.color = '#94a3b8'; bar.style.stroke = '#64748b'; }
+
+  document.getElementById('valV').innerText = (d.voltage || 0).toFixed(2) + ' V';
+  document.getElementById('valA').innerText = (d.current || 0).toFixed(2) + ' A';
+  document.getElementById('valW').innerText = Math.round(d.power || 0) + ' W';
+  document.getElementById('valD').innerText = (d.delta || 0) + ' mV';
+  document.getElementById('valTB').innerText = (d.tempBat || 0).toFixed(1) + ' Â°C';
+  document.getElementById('valTM').innerText = (d.tempMos || 0).toFixed(1) + ' Â°C';
+
+  if(curTab >= 0 && d.cells){
+    const grid = document.getElementById('cellsGrid');
+    grid.innerHTML = '';
+    d.cells.forEach((v, i) => {
+      const el = document.createElement('div');
+      el.className = 'cell';
+      el.innerHTML = `<small style="color:#94a3b8">C${i+1}</small><div style="font-weight:700;margin-top:2px">${v.toFixed(3)} V</div>`;
+      grid.appendChild(el);
+    });
+  }
+}
+
+function drawChart(){
+  if(!lastData || !lastData.history) return;
+  const cv = document.getElementById('liveChart');
+  const ctx = cv.getContext('2d');
+  const h = lastData.history;
+  ctx.clearRect(0, 0, cv.width, cv.height);
+
+  ctx.strokeStyle = '#334155';
+  ctx.beginPath();
+  ctx.moveTo(0, cv.height / 2);
+  ctx.lineTo(cv.width, cv.height / 2);
+  ctx.stroke();
+
+  if(h.length < 2) return;
+  const vals = h.map(x => chartMode === 'W' ? x.p : x.c);
+  let max = Math.max(...vals.map(Math.abs), chartMode === 'W' ? 500 : 10);
+
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = chartMode === 'W' ? '#10b981' : '#0ea5e9';
+  ctx.beginPath();
+  const step = cv.width / (h.length - 1);
+  vals.forEach((v, i) => {
+    const y = (cv.height / 2) - ((v / max) * (cv.height / 2 - 10));
+    if(i === 0) ctx.moveTo(0, y); else ctx.lineTo(i * step, y);
+  });
+  ctx.stroke();
+}
+
+async function loop(){
+  try{
+    const res = await fetch('/api/status');
+    lastData = await res.json();
+    render();
+    drawChart();
+  }catch(e){}
+  setTimeout(loop, 1500);
+}
+
+async function initServer(){
+  try{
+    const r = await fetch('/api/server');
+    const s = await r.json();
+    document.getElementById('ipBadge').innerText = 'http://' + s.ip + ':' + s.port;
+  }catch(e){}
+}
+
+initServer();
+loop();
+</script>
+</body>
+</html>

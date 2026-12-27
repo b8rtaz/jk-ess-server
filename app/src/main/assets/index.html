@@ -12,8 +12,10 @@ header{display:flex;justify-content:space-between;align-items:center;flex-wrap:w
 .logo{font-size:1.25rem;font-weight:700;color:var(--blue);display:flex;align-items:center;gap:8px}
 .badge{background:#0369a1;color:#fff;font-size:0.75rem;padding:3px 8px;border-radius:12px}
 .actions{display:flex;gap:8px;align-items:center}
-button{background:var(--card);color:var(--text);border:1px solid var(--border);padding:7px 12px;border-radius:8px;cursor:pointer;font-size:0.85rem;font-weight:600}
-button:hover{background:#2d3748}
+button, .btn-link{background:var(--card);color:var(--text);border:1px solid var(--border);padding:7px 12px;border-radius:8px;cursor:pointer;font-size:0.85rem;font-weight:600;text-decoration:none;display:inline-flex;align-items:center}
+button:hover, .btn-link:hover{background:#2d3748}
+.btn-green{background:#10b981;border:none;color:#fff}
+.btn-green:hover{background:#059669}
 .btn-blue{background:#0284c7;border:none;color:#fff}
 .btn-amber{background:#d97706;border:none;color:#fff}
 .tabs{display:flex;gap:8px;margin-bottom:14px;overflow-x:auto;padding-bottom:4px}
@@ -49,6 +51,8 @@ canvas{width:100%;height:160px;background:#0f172a;border-radius:8px;display:bloc
 <header>
   <div class="logo">⚡ JK ESS Server <span class="badge" id="ipBadge">http://...</span></div>
   <div class="actions">
+    <!-- PRZYCISK POBIERANIA APK -->
+    <a href="https://github.com/b8rtaz/jk-ess-server/releases/download/v1.0.0/JK-ESS-Server.apk" class="btn-link btn-green" id="btnApk" title="Pobierz APK na telefon">📲 Pobierz APK</a>
     <button onclick="toggleLang()" id="btnLang">EN</button>
     <button class="btn-blue" onclick="openModal('modalBle')" id="btnBle">Bluetooth</button>
     <button class="btn-amber" onclick="openModal('modalDonate')" id="btnDonate">☕ Dotacja</button>
@@ -129,6 +133,7 @@ canvas{width:100%;height:160px;background:#0f172a;border-radius:8px;display:bloc
 let curTab = -1, curLang = 'pl', chartMode = 'W', lastData = null, scanTimer = null;
 const T = {
   pl:{
+    apk:"📲 Pobierz APK",
     sum:"Suma", donate:"☕ Dotacja", donateHead:"☕ Wesprzyj Projekt",
     donateMsg:"Aplikacja jest w 100% darmowa i wolna od reklam. Jeśli jest dla Ciebie przydatna, możesz postawić kawę!",
     close:"Zamknij", scanHead:"Wybierz Bank i Połącz BLE", scanBtn:"Skanuj", scanningBtn:"⏳ Skanuję...",
@@ -141,6 +146,7 @@ const T = {
     waitingChart:"Zbieranie danych wykresu..."
   },
   en:{
+    apk:"📲 Download APK",
     sum:"Summary", donate:"☕ Donate", donateHead:"☕ Support the Project",
     donateMsg:"This app is 100% free and ad-free. If you find it useful, you can buy me a coffee!",
     close:"Close", scanHead:"Select Bank & Connect BLE", scanBtn:"Scan", scanningBtn:"⏳ Scanning...",
@@ -156,6 +162,7 @@ const T = {
 function applyLang(){
   const t = T[curLang];
   document.documentElement.lang = curLang;
+  document.getElementById('btnApk').innerText = t.apk;
   document.getElementById('btnLang').innerText = curLang === 'pl' ? 'EN' : 'PL';
   document.getElementById('btnDonate').innerText = t.donate;
   document.getElementById('tabSum').innerText = t.sum;
@@ -377,3 +384,233 @@ loop();
 </script>
 </body>
 </html>
+
+
+
+
+<!DOCTYPE html><html lang="pl"> <head> <meta charset="UTF-8"> <meta name="viewport" content="width=device-width,initial-scale=1.0"> <title>JK BMS ESS Monitor</title> <style> :root{--bg:#0f172a;--card:#1e293b;--text:#f8fafc;--muted:#94a3b8;--green:#10b981;--blue:#0ea5e9;--amber:#f59e0b;--red:#ef4444;--border:#334155} *{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif} body{background:var(--bg);color:var(--text);padding:14px;max-width:1100px;margin:auto} header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid var(--border)} .logo{font-size:1.25rem;font-weight:700;color:var(--blue);display:flex;align-items:center;gap:8px} .badge{background:#0369a1;color:#fff;font-size:0.75rem;padding:3px 8px;border-radius:12px} .actions{display:flex;gap:8px;align-items:center} button{background:var(--card);color:var(--text);border:1px solid var(--border);padding:7px 12px;border-radius:8px;cursor:pointer;font-size:0.85rem;font-weight:600} button:hover{background:#2d3748} .btn-blue{background:#0284c7;border:none;color:#fff} .btn-amber{background:#d97706;border:none;color:#fff} .tabs{display:flex;gap:8px;margin-bottom:14px;overflow-x:auto;padding-bottom:4px} .tab{flex:1;text-align:center;padding:10px;background:var(--card);border-radius:8px;border:1px solid var(--border);cursor:pointer;font-weight:700;font-size:0.9rem;min-width:75px;display:flex;align-items:center;justify-content:center;gap:5px} .tab.active{background:#0284c7;border-color:#38bdf8} .dot{width:8px;height:8px;border-radius:50%;background:#64748b;display:inline-block} .dot.on{background:var(--green)} .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;margin-bottom:14px} .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px} .dial-box{display:flex;flex-direction:column;align-items:center;justify-content:center;position:relative} svg.dial{width:190px;height:190px;transform:rotate(-90deg)} .dial-bg{fill:none;stroke:#334155;stroke-width:14} .dial-bar{fill:none;stroke:var(--green);stroke-width:14;stroke-linecap:round;stroke-dasharray:452;stroke-dashoffset:452;transition:stroke-dashoffset .5s,stroke .3s} .dial-center{position:absolute;display:flex;flex-direction:column;align-items:center;justify-content:center} .dial-val{font-size:2.4rem;font-weight:800} .dial-state{font-size:0.85rem;color:var(--muted);font-weight:600} .stats-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px} .stat{background:#0f172a;padding:10px;border-radius:8px;border:1px solid var(--border)} .stat-lbl{font-size:0.75rem;color:var(--muted)} .stat-val{font-size:1.2rem;font-weight:700;margin-top:2px} .chart-box{margin-top:14px} canvas{width:100%;height:160px;background:#0f172a;border-radius:8px;display:block} .cells{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:8px;margin-top:10px} .cell{background:#0f172a;padding:8px;border-radius:6px;border:1px solid var(--border);text-align:center} .modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,0.7);align-items:center;justify-content:center;padding:14px;z-index:99} .modal-content{background:var(--card);border:1px solid var(--border);padding:20px;border-radius:12px;max-width:440px;width:100%} .vis-row{display:flex;flex-wrap:wrap;gap:12px 18px;margin-bottom:14px} .vis-row label{display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:600} .vis-row input{width:18px;height:18px} </style> </head> <body> <header> <div class="logo">⚡ JK ESS Server <span class="badge" id="ipBadge">http://...</span></div> <div class="actions"> <button onclick="toggleLang()" id="btnLang">EN</button> <button class="btn-blue" onclick="openModal('modalBle')" id="btnBle">Bluetooth</button> <button class="btn-amber" onclick="openModal('modalDonate')" id="btnDonate">☕ Dotacja</button> </div> </header> <div class="tabs"> <div class="tab active" onclick="setTab(-1)" id="tabSum">Suma</div> <div class="tab" onclick="setTab(0)"><span class="dot" id="dot0"></span> B1</div> <div class="tab" onclick="setTab(1)"><span class="dot" id="dot1"></span> B2</div> <div class="tab" onclick="setTab(2)"><span class="dot" id="dot2"></span> B3</div> <div class="tab" onclick="setTab(3)"><span class="dot" id="dot3"></span> B4</div> <div class="tab" onclick="setTab(4)"><span class="dot" id="dot4"></span> B5</div> <div class="tab" onclick="setTab(5)"><span class="dot" id="dot5"></span> B6</div> <div class="tab" onclick="setTab(6)"><span class="dot" id="dot6"></span> B7</div> </div> <div class="grid"> <div class="card dial-box"> <svg class="dial" viewBox="0 0 180 180"> <circle class="dial-bg" cx="90" cy="90" r="72" /> <circle class="dial-bar" id="dialBar" cx="90" cy="90" r="72" /> </svg> <div class="dial-center"> <div class="dial-val" id="socVal">0%</div> <div class="dial-state" id="stateVal">Czuwanie</div> </div> </div> <div class="card"> <div class="stats-grid"> <div class="stat"><div class="stat-lbl" id="lblV">Napięcie</div><div class="stat-val" id="valV">0.00 V</div></div> <div class="stat"><div class="stat-lbl" id="lblA">Prąd</div><div class="stat-val" id="valA">0.00 A</div></div> <div class="stat"><div class="stat-lbl" id="lblW">Moc</div><div class="stat-val" id="valW">0 W</div></div> <div class="stat"><div class="stat-lbl" id="lblD">Delta Cell</div><div class="stat-val" id="valD">0 mV</div></div> <div class="stat"><div class="stat-lbl" id="lblTB">Temp. Aku</div><div class="stat-val" id="valTB">0.0 °C</div></div> <div class="stat"><div class="stat-lbl" id="lblTM">Temp. MOS</div><div class="stat-val" id="valTM">0.0 °C</div></div> </div> </div> </div> <div class="card chart-box"> <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"> <span style="font-weight:700" id="lblChart">Wykres Mocy (W)</span> <button onclick="toggleChartMode()" id="btnChartMode">Pokaż Prąd (A)</button> </div> <canvas id="liveChart" width="800" height="180"></canvas> </div> <div class="card" id="cellsBox" style="margin-top:14px;display:none"> <div style="font-weight:700;margin-bottom:8px" id="lblCells">Napięcia Ogniw 1-16</div> <div class="cells" id="cellsGrid"></div> </div> <div class="modal" id="modalBle"><div class="modal-content"> <h3 style="margin-bottom:10px" id="lblScanHead">Wybierz Bank i Połącz BLE</h3> <div style="display:flex;gap:8px;margin-bottom:12px"> <select id="selBank" style="flex:1;background:#0f172a;color:#fff;padding:8px;border-radius:6px;border:1px solid var(--border)"> <option value="0">Bank 1</option><option value="1">Bank 2</option><option value="2">Bank 3</option><option value="3">Bank 4</option> <option value="4">Bank 5</option><option value="5">Bank 6</option><option value="6">Bank 7</option> </select> <button class="btn-blue" onclick="startScan()" id="btnStartScan">Skanuj</button> </div> <div id="devList" style="max-height:220px;overflow-y:auto;margin-bottom:12px"></div> <div style="font-weight:700;margin-bottom:8px" id="lblVisible">Widoczne banki</div> <div class="vis-row"> <label><input type="checkbox" class="visBank" onchange="saveVisible()" checked> B1</label> <label><input type="checkbox" class="visBank" onchange="saveVisible()" checked> B2</label> <label><input type="checkbox" class="visBank" onchange="saveVisible()" checked> B3</label> <label><input type="checkbox" class="visBank" onchange="saveVisible()" checked> B4</label> <label><input type="checkbox" class="visBank" onchange="saveVisible()"> B5</label> <label><input type="checkbox" class="visBank" onchange="saveVisible()"> B6</label> <label><input type="checkbox" class="visBank" onchange="saveVisible()"> B7</label> </div> <button onclick="closeModal('modalBle')" id="btnCloseBle" style="width:100%">Zamknij</button> </div></div> <div class="modal" id="modalDonate"><div class="modal-content" style="text-align:center"> <h3 style="margin-bottom:8px" id="lblDonateHead">☕ Wesprzyj Projekt</h3> <p style="color:var(--muted);font-size:0.85rem;margin-bottom:14px" id="msgDonate">Aplikacja jest w 100% darmowa i wolna od reklam. Jeśli jest dla Ciebie przydatna, możesz postawić kawę!</p> <div style="background:#0f172a;padding:10px;border-radius:8px;border:1px solid var(--border);margin-bottom:14px;font-weight:700"><a href="https://paypal.me/b8rtaz" target="_blank" style="color:#fff;text-decoration:none">https://paypal.me/b8rtaz</a></div> <button onclick="closeModal('modalDonate')" id="btnCloseDonate" style="width:100%">Zamknij</button> </div></div> <script> let curTab = -1, curLang = 'pl', chartMode = 'W', lastData = null, scanTimer = null; const T = { pl:{ sum:"Suma", donate:"☕ Dotacja", donateHead:"☕ Wesprzyj Projekt", donateMsg:"Aplikacja jest w 100% darmowa i wolna od reklam. Jeśli jest dla Ciebie przydatna, możesz postawić kawę!", close:"Zamknij", scanHead:"Wybierz Bank i Połącz BLE", scanBtn:"Skanuj", scanningBtn:"⏳ Skanuję...", visible:"Widoczne banki", standby:"Czuwanie", chg:"Ładowanie", dis:"Rozładowanie", v:"Napięcie", a:"Prąd", w:"Moc", d:"Delta Cell", tb:"Temp. Aku", tm:"Temp. MOS", chP:"Wykres Mocy (W)", chC:"Wykres Prądu (A)", showA:"Pokaż Prąd (A)", showW:"Pokaż Moc (W)", cells:"Napięcia Ogniw 1-16", scan:"Skanuję BLE...", conn:"Połącz", noDev:"Nie znaleziono urządzeń. Włącz GPS i Bluetooth.", waitingChart:"Zbieranie danych wykresu..." }, en:{ sum:"Summary", donate:"☕ Donate", donateHead:"☕ Support the Project", donateMsg:"This app is 100% free and ad-free. If you find it useful, you can buy me a coffee!", close:"Close", scanHead:"Select Bank & Connect BLE", scanBtn:"Scan", scanningBtn:"⏳ Scanning...", visible:"Visible banks", standby:"Standby", chg:"Charging", dis:"Discharging", v:"Voltage", a:"Current", w:"Power", d:"Cell Delta", tb:"Bat Temp", tm:"MOS Temp", chP:"Power Chart (W)", chC:"Current Chart (A)", showA:"Show Current (A)", showW:"Show Power (W)", cells:"Cell Voltages 1-16", scan:"Scanning BLE...", conn:"Connect", noDev:"No devices found. Ensure GPS and Bluetooth are ON.", waitingChart:"Collecting chart data..." } }; function applyLang(){ const t = T[curLang]; document.documentElement.lang = curLang; document.getElementById('btnLang').innerText = curLang === 'pl' ? 'EN' : 'PL'; document.getElementById('btnDonate').innerText = t.donate; document.getElementById('tabSum').innerText = t.sum; document.getElementById('lblV').innerText = t.v; document.getElementById('lblA').innerText = t.a; document.getElementById('lblW').innerText = t.w; document.getElementById('lblD').innerText = t.d; document.getElementById('lblTB').innerText = t.tb; document.getElementById('lblTM').innerText = t.tm; document.getElementById('lblChart').innerText = chartMode === 'W' ? t.chP : t.chC; document.getElementById('btnChartMode').innerText = chartMode === 'W' ? t.showA : t.showW; document.getElementById('lblScanHead').innerText = t.scanHead; document.getElementById('lblVisible').innerText = t.visible; const scanBtn = document.getElementById('btnStartScan'); if(!scanBtn.disabled) scanBtn.innerText = t.scanBtn; document.getElementById('btnCloseBle').innerText = t.close; document.getElementById('lblDonateHead').innerText = t.donateHead; document.getElementById('msgDonate').innerText = t.donateMsg; document.getElementById('btnCloseDonate').innerText = t.close; } function toggleLang(){ curLang = curLang === 'pl' ? 'en' : 'pl'; applyLang(); render(); drawChart(); } function setTab(idx){ curTab = idx; document.querySelectorAll('.tab').forEach((t, i) => t.classList.toggle('active', (i - 1) === idx)); document.getElementById('cellsBox').style.display = idx >= 0 ? 'block' : 'none'; render(); drawChart(); } function toggleChartMode(){ chartMode = chartMode === 'W' ? 'A' : 'W'; applyLang(); drawChart(); } function openModal(id){ document.getElementById(id).style.display = 'flex'; } function closeModal(id){ document.getElementById(id).style.display = 'none'; } // Pokazywanie i ukrywanie zakładek B1-B7 function applyVisible(){ const tabs = document.querySelectorAll('.tab'); document.querySelectorAll('.visBank').forEach((c, i) => { tabs[i + 1].style.display = c.checked ? '' : 'none'; if(!c.checked && curTab === i) setTab(-1); }); } function saveVisible(){ applyVisible(); const v = [...document.querySelectorAll('.visBank')].map(c => c.checked); try{ localStorage.setItem('visibleBanks', JSON.stringify(v)); }catch(e){} } function loadVisible(){ try{ const v = JSON.parse(localStorage.getItem('visibleBanks')); if(v) document.querySelectorAll('.visBank').forEach((c, i) => { if(i < v.length) c.checked = v[i]; }); }catch(e){} applyVisible(); } async function startScan(){ const btn = document.getElementById('btnStartScan'); const box = document.getElementById('devList'); btn.disabled = true; btn.innerText = T[curLang].scanningBtn; box.innerHTML = `<div style="padding:14px;text-align:center;color:var(--muted)">${T[curLang].scan}</div>`; await fetch('/api/scan', { cache: 'no-store' }); let attempts = 0; if(scanTimer) clearInterval(scanTimer); scanTimer = setInterval(async () => { attempts++; const found = await loadDevices(); if(attempts >= 6){ clearInterval(scanTimer); btn.disabled = false; btn.innerText = T[curLang].scanBtn; if(!found){ box.innerHTML = `<div style="padding:12px;text-align:center;color:var(--amber);font-size:0.85rem">${T[curLang].noDev}</div>`; } } }, 1200); } async function loadDevices(){ try { const res = await fetch('/api/scan_results', { cache: 'no-store' }); const list = await res.json(); const box = document.getElementById('devList'); if(!list || list.length === 0) return false; box.innerHTML = ''; list.forEach(d => { const row = document.createElement('div'); row.style = 'display:flex;justify-content:space-between;align-items:center;padding:8px;border-bottom:1px solid #334155'; row.innerHTML = `<div><b>${d.name}</b><br><small style="color:#94a3b8">${d.mac} (${d.rssi} dBm)</small></div>`; const btn = document.createElement('button'); btn.className = 'btn-blue'; btn.innerText = T[curLang].conn; btn.onclick = async () => { btn.innerText = "⏳..."; const b = document.getElementById('selBank').value; await fetch(`/api/connect?bank=${b}&mac=${encodeURIComponent(d.mac)}&name=${encodeURIComponent(d.name)}`, { cache: 'no-store' }); // Podłączony bank automatycznie staje się widoczny document.querySelectorAll('.visBank')[b].checked = true; saveVisible(); closeModal('modalBle'); }; row.appendChild(btn); box.appendChild(row); }); return true; } catch(e) { return false; } } function render(){ applyLang(); if(!lastData) return; const t = T[curLang]; if(lastData.banks){ lastData.banks.forEach((b, i) => { const dot = document.getElementById('dot' + i); if(dot) dot.className = 'dot' + (b.connected ? ' on' : ''); }); } let d = curTab < 0 ? lastData.summary : lastData.banks[curTab]; if(!d) return; const soc = d.soc || 0; document.getElementById('socVal').innerText = soc + '%'; const offset = 452 - (452 * (soc / 100)); const bar = document.getElementById('dialBar'); bar.style.strokeDashoffset = offset; // Kolor koła: czerwony 0-20%, zielony powyżej 20% bar.style.stroke = soc <= 20 ? '#ef4444' : '#10b981'; const p = d.power || 0; const stateEl = document.getElementById('stateVal'); if(p > 15){ stateEl.innerText = t.chg; stateEl.style.color = '#10b981'; } else if(p < -15){ stateEl.innerText = t.dis; stateEl.style.color = '#0ea5e9'; } else { stateEl.innerText = t.standby; stateEl.style.color = '#94a3b8'; } document.getElementById('valV').innerText = (d.voltage || 0).toFixed(2) + ' V'; document.getElementById('valA').innerText = (d.current || 0).toFixed(2) + ' A'; document.getElementById('valW').innerText = Math.round(d.power || 0) + ' W'; document.getElementById('valD').innerText = (d.delta || 0) + ' mV'; document.getElementById('valTB').innerText = (d.tempBat || 0).toFixed(1) + ' °C'; document.getElementById('valTM').innerText = (d.tempMos || 0).toFixed(1) + ' °C'; if(curTab >= 0 && d.cells){ document.getElementById('lblCells').innerText = d.name ? `${t.cells} — ${d.name}` : t.cells; const grid = document.getElementById('cellsGrid'); grid.innerHTML = ''; d.cells.forEach((v, i) => { const el = document.createElement('div'); el.className = 'cell'; el.innerHTML = `<small style="color:#94a3b8">C${i+1}</small><div style="font-weight:700;margin-top:2px">${v.toFixed(3)} V</div>`; grid.appendChild(el); }); } } function drawChart(){ const cv = document.getElementById('liveChart'); const ctx = cv.getContext('2d'); ctx.clearRect(0, 0, cv.width, cv.height); const midY = cv.height / 2; ctx.strokeStyle = '#334155'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(0, midY); ctx.lineTo(cv.width, midY); ctx.stroke(); if(!lastData) return; const h = curTab < 0 ? lastData.history : (lastData.banks && lastData.banks[curTab] ? lastData.banks[curTab].history : null); if(!h || h.length < 2){ ctx.fillStyle = '#64748b'; ctx.font = '13px sans-serif'; ctx.fillText(T[curLang].waitingChart, 14, midY - 10); return; } const vals = h.map(x => chartMode === 'W' ? x.p : x.c); const minScale = chartMode === 'W' ? 500 : 10; const max = Math.max(...vals.map(Math.abs), minScale); const unit = chartMode === 'W' ? 'W' : 'A'; const padLeft = 58; const plotW = cv.width - padLeft - 10; // Etykiety skali osi Y ctx.fillStyle = '#94a3b8'; ctx.font = '11px sans-serif'; ctx.fillText('+' + Math.round(max) + ' ' + unit, 6, 16); ctx.fillText('0 ' + unit, 6, midY - 4); ctx.fillText('-' + Math.round(max) + ' ' + unit, 6, cv.height - 6); // Linia wykresu ctx.lineWidth = 2.5; ctx.strokeStyle = chartMode === 'W' ? '#10b981' : '#0ea5e9'; ctx.beginPath(); const step = plotW / (h.length - 1); vals.forEach((v, i) => { const x = padLeft + i * step; const y = midY - ((v / max) * (midY - 14)); if(i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }); ctx.stroke(); } async function loop(){ try{ const res = await fetch('/api/status', { cache: 'no-store' }); lastData = await res.json(); render(); drawChart(); }catch(e){} setTimeout(loop, 1200); } async function initServer(){ try{ const r = await fetch('/api/server', { cache: 'no-store' }); const s = await r.json(); document.getElementById('ipBadge').innerText = 'http://' + s.ip + ':' + s.port; }catch(e){} } applyLang(); loadVisible(); initServer(); loop(); </script> </body> </html> TUTAJ ? TO WKLEJ
+
+
+Max
+
+
+Dokładnie z tego miejsca:
+
+Kliknij Prawym Przyciskiem Myszy na niebieski napis JK-ESS-Server.apk (tam pod napisem Assets) i wybierz „Kopiuj adres linku” (lub Copy link address).
+
+Twój gotowy, bezpośredni link to dokładnie:
+
+text
+
+https://github.com/b8rtaz/jk-ess-server/releases/download/v1.0.0/JK-ESS-Server.apk
+Gotowy kod do wklejenia do Twojego index.html:
+Możesz po prostu skopiować ten gotowiec i wkleić go w swoim pliku index.html:
+
+HTML
+
+<div style="text-align: center; margin: 30px 0;">
+    <!-- Przycisk pobierania -->
+    <a href="https://github.com/b8rtaz/jk-ess-server/releases/download/v1.0.0/JK-ESS-Server.apk" class="download-btn">
+        📱 Pobierz JK-ESS-Server (.APK)
+    </a>
+
+    <br><br>
+    
+    <!-- Kod QR dla telefonu -->
+    <p style="font-family: sans-serif; color: #555;">Zeskanuj telefonem, aby pobrać:</p>
+    <img src="https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=https://github.com/b8rtaz/jk-ess-server/releases/download/v1.0.0/JK-ESS-Server.apk" alt="QR Kod" style="border-radius: 10px; border: 1px solid #ccc; padding: 5px;" />
+</div>
+
+<style>
+.download-btn {
+    display: inline-block;
+    padding: 15px 30px;
+    background-color: #2ea44f;
+    color: #ffffff;
+    font-size: 18px;
+    font-weight: bold;
+    text-decoration: none;
+    border-radius: 8px;
+    box-shadow: 0 4px 6px rgba(0,0,0,0.2);
+    transition: 0.2s;
+    font-family: sans-serif;
+}
+.download-btn:hover {
+    background-color: #2c974b;
+    transform: scale(1.04);
+}
+</style>
+Jak klikniesz ten przycisk na stronie, przeglądarka od razu zacznie pobierać plik APK.
+
+
+
+
+Screenshot 2026-12-27 211424.png
+gdziue skopiowac?
+
+
+
+Max
+
+
+Widzę po Twoim repozytorium, że po prawej stronie masz sekcję Releases i masz już plik index.html (widoczny w commicie folderu app).
+
+Najprostszy i najbardziej profesjonalny sposób na GitHubie (bez zaśmiecania kodu dużym plikiem APK) to użycie GitHub Releases, a potem wklejenie linku do index.html.
+
+Oto jak to zrobić krok po kroku:
+
+Krok 1: Wrzuć plik .apk do Releases na GitHubie
+Na stronie ze swojego screena, po prawej stronie znajdź sekcję Releases i kliknij niebieski napis: Create a new release.
+W polu Choose a tag wpisz np.: v1.0.0 i kliknij Create new tag.
+W polu Release title wpisz np.: Wersja 1.0.0.
+Niżej masz pole z napisem Attach binaries by dropping them here or selecting them – przeciągnij tam swój plik .apk z komputera.
+Poczekaj aż plik się załaduje i kliknij zielony przycisk na dole: Publish release.
+Krok 2: Skopiuj bezpośredni link do pobierania
+Po opublikowaniu zobaczysz swój plik .apk na liście (w sekcji Assets).
+Kliknij na ten plik Prawym Przyciskiem Myszy i wybierz Kopiuj adres linku.
+Twój link będzie wyglądał mniej więcej tak:
+https://github.com/b8rtaz/jk-ess-server/releases/download/v1.0.0/twoja-nazwa.apk
+Krok 3: Dodaj przycisk do swojej strony (index.html)
+Wejdź w folder app (gdzie masz swój index.html) i kliknij ikonę ołówka ✏️ (edycja pliku).
+W miejscu, w którym ma być przycisk, wklej ten kod (podmień link na swój z Kroku 2):
+HTML
+
+<!-- Przycisk do pobrania -->
+<a href="TUTAJ_WKLEJ_SKOPIOWANY_LINK_DO_APK" class="download-btn">
+    📱 Pobierz Aplikację (.APK)
+</a>
+
+<!-- Prosty styl, żeby przycisk wyglądał nowocześnie -->
+<style>
+.download-btn {
+    display: inline-block;
+    padding: 14px 28px;
+    background-color: #2ea44f; /* Ładny zielony kolor */
+    color: #ffffff;
+    font-size: 18px;
+    font-weight: bold;
+    text-decoration: none;
+    border-radius: 6px;
+    box-shadow: 0 4px 6px rgba(0,0,0,0.15);
+    transition: transform 0.1s ease, background-color 0.2s;
+    font-family: sans-serif;
+}
+.download-btn:hover {
+    background-color: #2c974b;
+    transform: scale(1.03);
+}
+</style>
+Kliknij Commit changes na górze po prawej.
+🔥 Opcja PRO: Dodaj od razu kod QR (dla wygody)
+Jeśli ktoś wejdzie na Twoją stronę z komputera, nie będzie musiał przesyłać sobie pliku na telefon – wystarczy, że zeskanuje ekran aparatem:
+
+HTML
+
+<div style="text-align: center; margin-top: 20px;">
+    <a href="TUTAJ_LINK_DO_APK" class="download-btn">📱 Pobierz APK</a>
+    <br><br>
+    <p>Lub zeskanuj telefonem, aby pobrać od razu:</p>
+    <img src="https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=TUTAJ_LINK_DO_APK" alt="QR Code" style="border-radius: 8px;" />
+</div>
+(Pamiętaj, aby podmienić TUTAJ_LINK_DO_APK w obu miejscach na link z Kroku 2).
+
+
+
+
+Screenshot 2026-12-27 210829.png
+mam cos takiego ale chce dodac download apk
+
+
+
+Max
+
+
+Aby dodać plik .apk na swój serwer i umożliwić jego bardzo łatwe pobieranie użytkownikom (zarówno na telefonie, jak i na komputerze), masz dwa najwygodniejsze sposoby:
+
+Sposób 1: Bezpośrednio przez Twój serwer Node.js / Express (Zalecane)
+Jeśli Twój projekt (jk-ess-server) oparty jest na Node.js i Expressie:
+
+1. Umieść plik na serwerze
+W głównym katalogu projektu stwórz folder na pliki statyczne (jeśli go nie ma), np. public/ lub downloads/, i wrzuć tam swój plik, np. app.apk.
+
+2. Ustaw serwowanie plików w kodzie (np. index.js / server.js)
+Upewnij się, że Express udostępnia ten folder:
+
+JavaScript
+
+const express = require('express');
+const app = express();
+const path = require('path');
+
+// Udostępnienie folderu "public"
+app.use(express.static('public'));
+
+// LUB dedykowana trasa do wymuszenia pobierania pliku:
+app.get('/pobierz', (req, res) => {
+    const file = path.join(__dirname, 'public', 'twoja_aplikacja.apk');
+    res.download(file, 'Aplikacja-JK.apk'); // Wymusza pobranie pliku z określoną nazwą
+});
+3. Dodaj ładny przycisk na stronie (HTML)
+Na swojej stronie (w pliku .html) dodaj prosty przycisk:
+
+HTML
+
+<!-- Jeśli używasz dedykowanego endpointu: -->
+<a href="/pobierz" class="download-btn">📲 Pobierz Aplikację (.APK)</a>
+
+<!-- Albo bezpośredni link do pliku: -->
+<a href="/twoja_aplikacja.apk" download class="download-btn">📲 Pobierz Aplikację (.APK)</a>
+Styl CSS, żeby przycisk wyglądał profesjonalnie (opcjonalnie):
+
+CSS
+
+.download-btn {
+    display: inline-block;
+    padding: 15px 30px;
+    background-color: #28a745;
+    color: white;
+    font-size: 18px;
+    font-weight: bold;
+    text-decoration: none;
+    border-radius: 8px;
+    box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+    transition: 0.2s;
+}
+.download-btn:hover {
+    background-color: #218838;
+}
+Sposób 2: Przez GitHub Releases (Najlepsze, żeby nie obciążać serwera)
+Jeśli Twój kod jest na GitHubie:
+
+Wejdź na swoje repozytorium na GitHubie.
+Po prawej stronie kliknij Releases -> Create a new release.
+Wpisz wersję (np. v1.0.0) i przeciągnij plik .apk w pole Attach binaries....
+Kliknij Publish release.
+Kliknij prawym przyciskiem myszy na wrzucony plik .apk i wybierz Kopiuj adres linku.
+Wstaw ten link bezpośrednio na swoją stronę:
+HTML
+
+<a href="https://github.com/twoj-user/repo/releases/download/v1.0.0/app.apk" class="download-btn">
+    Pobierz APK
+</a>
+💡 Mega ułatwienie: Kod QR na stronie
+Większość ludzi przegląda strony na komputerze, ale aplikację chce mieć na telefonie.
+Warto na stronie obok przycisku dodać kod QR, który po zeskanowaniu aparatem telefonu od razu pobierze plik:
+
+Możesz wygenerować kod QR w locie przez darmowe API Google/qrserver:
+
+HTML
+
+<div style="text-align: center;">
+    <a href="/pobierz" class="download-btn">Pobierz APK na telefon</a>
+    <p>Lub zeskanuj telefonem:</p>
+    <img src="https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=https://twoja-domena.pl/pobierz" alt="QR Kod do pobrania" />
+</div>
+(Zastąp https://twoja-domena.pl/pobierz rzeczywistym adresem do pobierania).
+
+
+
+
+b8rtaz/jk-ess-server JAK DODAC APK ABY MOZNA BYLO JA POBRAC JAKOS EASY Z MOJEJ STRONY
+
+

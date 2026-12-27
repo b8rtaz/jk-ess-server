@@ -1,24 +1,34 @@
 package com.jkess.server;
 
+import android.annotation.SuppressLint;
 import android.bluetooth.*;
 import android.bluetooth.le.*;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
+
 import java.io.ByteArrayOutputStream;
 import java.util.*;
 
+@SuppressLint("MissingPermission")
 public class BleBankManager {
+    private static final String TAG = "BleBankManager";
     private static BleBankManager instance;
     private final Context ctx;
     private BluetoothAdapter adapter;
+    private BluetoothLeScanner scanner;
+
     private final BankData[] banks = new BankData[4];
     private final BluetoothGatt[] gatts = new BluetoothGatt[4];
     private final ByteArrayOutputStream[] buffers = new ByteArrayOutputStream[4];
     private final List<Map<String, String>> scanResults = new ArrayList<>();
     private final List<HistoryPoint> history = new ArrayList<>();
     private final SharedPreferences prefs;
+
+    private boolean isScanning = false;
+    private ScanCallback activeScanCallback = null;
 
     private static final UUID UUID_SERVICE = UUID.fromString("0000ffe0-0000-1000-8000-00805f9b34fb");
     private static final UUID UUID_CHAR = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb");
@@ -62,11 +72,15 @@ public class BleBankManager {
     public void init() {
         BluetoothManager bm = (BluetoothManager) ctx.getSystemService(Context.BLUETOOTH_SERVICE);
         if (bm != null) adapter = bm.getAdapter();
+        
         for (int i = 0; i < 4; i++) {
             String mac = prefs.getString("mac_" + i, "");
             String name = prefs.getString("name_" + i, "Bank " + (i + 1));
-            if (!mac.isEmpty()) connectBank(i, mac, name);
+            if (!mac.isEmpty()) {
+                connectBank(i, mac, name);
+            }
         }
+        
         new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
             @Override
             public void run() {
@@ -89,80 +103,121 @@ public class BleBankManager {
         if (history.size() > 200) history.remove(0);
     }
 
-    public void startScan() {
+    public synchronized void startScan() {
         if (adapter == null || !adapter.isEnabled()) return;
-        BluetoothLeScanner scanner = adapter.getBluetoothLeScanner();
+        scanner = adapter.getBluetoothLeScanner();
         if (scanner == null) return;
+
+        stopScan(); // Upewnij się, że poprzedni skan jest zatrzymany
+
         synchronized (scanResults) { scanResults.clear(); }
-        scanner.startScan(new ScanCallback() {
+        isScanning = true;
+
+        ScanSettings settings = new ScanSettings.Builder()
+                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+                .build();
+
+        activeScanCallback = new ScanCallback() {
             @Override
             public void onScanResult(int callbackType, ScanResult result) {
                 BluetoothDevice dev = result.getDevice();
+                if (dev == null || dev.getAddress() == null) return;
+
                 String name = dev.getName();
+                if (name == null && result.getScanRecord() != null) {
+                    name = result.getScanRecord().getDeviceName();
+                }
+                if (name == null || name.trim().isEmpty()) {
+                    name = "JK-BMS / BLE Device";
+                }
+
                 String mac = dev.getAddress();
-                if (name != null && (name.contains("JK") || name.contains("BMS"))) {
-                    synchronized (scanResults) {
-                        for (Map<String, String> item : scanResults) {
-                            if (mac.equals(item.get("mac"))) return;
-                        }
-                        Map<String, String> m = new HashMap<>();
-                        m.put("name", name);
-                        m.put("mac", mac);
-                        m.put("rssi", String.valueOf(result.getRssi()));
-                        scanResults.add(m);
+
+                synchronized (scanResults) {
+                    for (Map<String, String> item : scanResults) {
+                        if (mac.equalsIgnoreCase(item.get("mac"))) return;
                     }
+                    Map<String, String> m = new HashMap<>();
+                    m.put("name", name);
+                    m.put("mac", mac);
+                    m.put("rssi", String.valueOf(result.getRssi()));
+                    scanResults.add(m);
                 }
             }
-        });
-        new Handler(Looper.getMainLooper()).postDelayed(() -> {
-            try { scanner.stopScan(new ScanCallback() {}); } catch (Exception ignored) {}
-        }, 8000);
+        };
+
+        scanner.startScan(null, settings, activeScanCallback);
+
+        // Auto-stop po 8 sekundach
+        new Handler(Looper.getMainLooper()).postDelayed(this::stopScan, 8000);
+    }
+
+    public synchronized void stopScan() {
+        if (scanner != null && isScanning && activeScanCallback != null) {
+            try {
+                scanner.stopScan(activeScanCallback);
+            } catch (Exception ignored) {}
+            isScanning = false;
+            activeScanCallback = null;
+        }
     }
 
     public void connectBank(int index, String mac, String name) {
-        if (index < 0 || index >= 4 || adapter == null) return;
+        if (index < 0 || index >= 4 || adapter == null || mac == null || mac.isEmpty()) return;
         disconnectBank(index);
+
         banks[index].mac = mac;
         banks[index].name = name;
         prefs.edit().putString("mac_" + index, mac).putString("name_" + index, name).apply();
 
-        BluetoothDevice device = adapter.getRemoteDevice(mac);
-        gatts[index] = device.connectGatt(ctx, false, new BluetoothGattCallback() {
-            @Override
-            public void onConnectionStateChange(BluetoothGatt gatt, int status, int newState) {
-                if (newState == BluetoothProfile.STATE_CONNECTED) {
-                    banks[index].connected = true;
-                    gatt.discoverServices();
-                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                    banks[index].connected = false;
+        try {
+            BluetoothDevice device = adapter.getRemoteDevice(mac);
+            // TRANSPORT_LE jest kluczowy dla Androida 14
+            gatts[index] = device.connectGatt(ctx, false, new BluetoothGattCallback() {
+                @Override
+                public void onConnectionStateChange(BluetoothGatt gatt, int status, int newState) {
+                    if (newState == BluetoothProfile.STATE_CONNECTED) {
+                        banks[index].connected = true;
+                        gatt.discoverServices();
+                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                        banks[index].connected = false;
+                    }
                 }
-            }
 
-            @Override
-            public void onServicesDiscovered(BluetoothGatt gatt, int status) {
-                BluetoothGattService s = gatt.getService(UUID_SERVICE);
-                if (s == null) return;
-                BluetoothGattCharacteristic c = s.getCharacteristic(UUID_CHAR);
-                if (c == null) return;
-                gatt.setCharacteristicNotification(c, true);
-                BluetoothGattDescriptor d = c.getDescriptor(UUID_CCCD);
-                if (d != null) {
-                    d.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
-                    gatt.writeDescriptor(d);
+                @Override
+                public void onServicesDiscovered(BluetoothGatt gatt, int status) {
+                    if (status != BluetoothGatt.GATT_SUCCESS) return;
+                    BluetoothGattService s = gatt.getService(UUID_SERVICE);
+                    if (s == null) return;
+                    BluetoothGattCharacteristic c = s.getCharacteristic(UUID_CHAR);
+                    if (c == null) return;
+                    
+                    gatt.setCharacteristicNotification(c, true);
+                    BluetoothGattDescriptor d = c.getDescriptor(UUID_CCCD);
+                    if (d != null) {
+                        d.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                        gatt.writeDescriptor(d);
+                    }
                 }
-            }
 
-            @Override
-            public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic ch) {
-                byte[] val = ch.getValue();
-                if (val != null) processBleData(index, val);
-            }
-        });
+                @Override
+                public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic ch) {
+                    byte[] val = ch.getValue();
+                    if (val != null) processBleData(index, val);
+                }
+            }, BluetoothDevice.TRANSPORT_LE);
+        } catch (Exception e) {
+            Log.e(TAG, "Błąd łączenia z bankiem " + index, e);
+        }
     }
 
     public void disconnectBank(int index) {
         if (gatts[index] != null) {
-            try { gatts[index].disconnect(); gatts[index].close(); } catch (Exception ignored) {}
+            try {
+                gatts[index].disconnect();
+                gatts[index].close();
+            } catch (Exception ignored) {}
             gatts[index] = null;
         }
         banks[index].connected = false;
@@ -172,7 +227,6 @@ public class BleBankManager {
         ByteArrayOutputStream buf = buffers[bankIdx];
         buf.write(chunk, 0, chunk.length);
         byte[] arr = buf.toByteArray();
-
         int head = -1;
         for (int i = 0; i <= arr.length - 4; i++) {
             if ((arr[i] & 0xFF) == 0x55 && (arr[i+1] & 0xFF) == 0xAA && (arr[i+2] & 0xFF) == 0xEB && (arr[i+3] & 0xFF) == 0x90) {
@@ -185,13 +239,11 @@ public class BleBankManager {
             return;
         }
         if (arr.length - head < 300) return;
-
         byte[] frame = new byte[300];
         System.arraycopy(arr, head, frame, 0, 300);
         buf.reset();
         int rem = arr.length - (head + 300);
         if (rem > 0) buf.write(arr, head + 300, rem);
-
         parseFrame(bankIdx, frame);
     }
 
@@ -204,7 +256,7 @@ public class BleBankManager {
             cellCount = d[6] & 0xFF;
         }
         if (cellCount <= 0 || cellCount > 24) cellCount = 16;
-
+        
         double minV = 999.0;
         double maxV = 0.0;
         for (int i = 0; i < 16; i++) {
@@ -222,21 +274,22 @@ public class BleBankManager {
             }
         }
         b.deltaMv = (maxV > minV && minV < 900.0) ? (int) Math.round((maxV - minV) * 1000.0) : 0;
-
+        
         int vPos = (offset == 32) ? 118 : 20;
         int rawV = ((d[vPos+1] & 0xFF) << 8) | (d[vPos] & 0xFF);
         b.voltage = rawV / 100.0;
-
+        
         int cPos = (offset == 32) ? 126 : 24;
         short rawC = (short) (((d[cPos+1] & 0xFF) << 8) | (d[cPos] & 0xFF));
         b.current = rawC / 100.0;
         b.power = Math.round(b.voltage * b.current * 10.0) / 10.0;
-
+        
         int socPos = (offset == 32) ? 141 : 32;
         b.soc = d[socPos] & 0xFF;
-
+        
         int tBatPos = (offset == 32) ? 130 : 28;
         b.tempBat = (short) (((d[tBatPos+1] & 0xFF) << 8) | (d[tBatPos] & 0xFF));
+        
         int tMosPos = (offset == 32) ? 134 : 30;
         b.tempMos = (short) (((d[tMosPos+1] & 0xFF) << 8) | (d[tMosPos] & 0xFF));
     }
@@ -245,7 +298,6 @@ public class BleBankManager {
         StringBuilder sb = new StringBuilder("{");
         double sumV = 0, sumI = 0, sumP = 0;
         int active = 0, sumSoc = 0;
-
         sb.append("\"banks\":[");
         for (int i = 0; i < 4; i++) {
             BankData b = banks[i];
@@ -270,7 +322,6 @@ public class BleBankManager {
         sb.append("],");
         int avgSoc = active > 0 ? (sumSoc / active) : 0;
         sb.append(String.format(Locale.US, "\"summary\":{\"voltage\":%.2f,\"current\":%.2f,\"power\":%.1f,\"soc\":%d,\"active\":%d},", sumV, sumI, sumP, avgSoc, active));
-
         sb.append("\"history\":[");
         for (int i = 0; i < history.size(); i++) {
             if (i > 0) sb.append(",");
@@ -283,10 +334,12 @@ public class BleBankManager {
 
     public synchronized String getScanResultsJson() {
         StringBuilder sb = new StringBuilder("[");
-        for (int i = 0; i < scanResults.size(); i++) {
-            if (i > 0) sb.append(",");
-            Map<String, String> m = scanResults.get(i);
-            sb.append(String.format("{\"name\":\"%s\",\"mac\":\"%s\",\"rssi\":%s}", m.get("name"), m.get("mac"), m.get("rssi")));
+        synchronized (scanResults) {
+            for (int i = 0; i < scanResults.size(); i++) {
+                if (i > 0) sb.append(",");
+                Map<String, String> m = scanResults.get(i);
+                sb.append(String.format("{\"name\":\"%s\",\"mac\":\"%s\",\"rssi\":%s}", m.get("name"), m.get("mac"), m.get("rssi")));
+            }
         }
         sb.append("]");
         return sb.toString();

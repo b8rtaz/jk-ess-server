@@ -25,8 +25,6 @@ public class BleBankManager {
     private final byte[][] streamBuffers = new byte[4][2048];
     private final int[] streamLens = new int[4];
     private final byte[][] lastFrames = new byte[4][];
-    private final int[] detCellOff = new int[4];
-    private final int[] detVOff = new int[4];
 
     private final List<Map<String, String>> scanResults = new ArrayList<>();
     private final List<HistoryPoint> history = new ArrayList<>();
@@ -41,12 +39,12 @@ public class BleBankManager {
     public static final UUID UUID_CHAR = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb");
     public static final UUID UUID_CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
-    // Standardowa ramka zapytania o odczyt JK02 (Read All Data - 0x97)
-    private static final byte[] REQ_POLL_FRAME = new byte[]{
+    // Rozkaz 0x96 - Żądanie odczytu danych telemetrycznych (Live Cells, V, I, SOC, Temp)
+    private static final byte[] REQ_POLL_TELEMETRY = new byte[]{
             (byte) 0xAA, (byte) 0x55, (byte) 0x90, (byte) 0xEB,
-            (byte) 0x97, 0x00, 0x00, 0x00, 0x00, 0x00,
+            (byte) 0x96, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, (byte) 0x11
+            0x00, 0x00, 0x00, (byte) 0x10
     };
 
     public static class BankData {
@@ -97,7 +95,7 @@ public class BleBankManager {
             public void run() {
                 pollNextBank();
                 if (pollBankIndex == 0) recordHistory();
-                mainHandler.postDelayed(this, 300);
+                mainHandler.postDelayed(this, 350);
             }
         }, 1000);
     }
@@ -115,9 +113,9 @@ public class BleBankManager {
                 
                 c.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
                 if (Build.VERSION.SDK_INT >= 33) {
-                    gatt.writeCharacteristic(c, REQ_POLL_FRAME, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
+                    gatt.writeCharacteristic(c, REQ_POLL_TELEMETRY, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
                 } else {
-                    c.setValue(REQ_POLL_FRAME);
+                    c.setValue(REQ_POLL_TELEMETRY);
                     gatt.writeCharacteristic(c);
                 }
             } catch (Exception ignored) {}
@@ -301,123 +299,70 @@ public class BleBankManager {
         }
 
         lastFrames[bankIdx] = frame;
-        parseFrameJK02(bankIdx, frame);
+        parseFrameJKPB(bankIdx, frame);
     }
 
-    // ===== DEKODER RAMKI JK02 (obsługa Little Endian i Big Endian) =====
-    private void parseFrameJK02(int idx, byte[] d) {
+    // ===== DEKODER RAMKI TELEMETRYCZNEJ JK PB (0x02) =====
+    private void parseFrameJKPB(int idx, byte[] d) {
         BankData b = banks[idx];
+        int frameType = d[4] & 0xFF;
 
-        // 1. ODCZYT OGNIW (Przeszukiwanie z autodetekcją Endianness)
-        int cellOff = -1;
-        boolean isLittleEndian = true;
-        double[] tmpCells = new double[16];
+        // Ignorujemy ramki inne niż pomiarowe (0x02)
+        if (frameType != 0x02) {
+            return;
+        }
 
-        // Szukamy sekwencji 16 ogniw w zakresie 1.8V - 4.35V
-        for (int start = 6; start <= 80; start += 2) {
-            int okLE = 0, okBE = 0;
-            double[] cLE = new double[16];
-            double[] cBE = new double[16];
-
-            for (int i = 0; i < 16; i++) {
-                int p = start + (i * 2);
-                if (p + 1 >= d.length) break;
-                
-                int mvLE = (d[p] & 0xFF) | ((d[p + 1] & 0xFF) << 8);
-                int mvBE = ((d[p] & 0xFF) << 8) | (d[p + 1] & 0xFF);
-
-                cLE[i] = mvLE / 1000.0;
-                cBE[i] = mvBE / 1000.0;
-
-                if (mvLE >= 1800 && mvLE <= 4350) okLE++;
-                if (mvBE >= 1800 && mvBE <= 4350) okBE++;
-            }
-
-            if (okLE >= 14) {
-                cellOff = start;
-                isLittleEndian = true;
-                tmpCells = cLE;
-                break;
-            } else if (okBE >= 14) {
-                cellOff = start;
-                isLittleEndian = false;
-                tmpCells = cBE;
-                break;
+        // 1. NAPIĘCIA OGNIW 1..16 (od bajtu 6, Little Endian, uint16 w mV)
+        double minV = 999.0, maxV = 0.0, sumV = 0.0;
+        for (int i = 0; i < 16; i++) {
+            int p = 6 + (i * 2);
+            int mv = (d[p] & 0xFF) | ((d[p + 1] & 0xFF) << 8);
+            double v = mv / 1000.0;
+            b.cells[i] = v;
+            if (v > 1.5) {
+                sumV += v;
+                if (v < minV) minV = v;
+                if (v > maxV) maxV = v;
             }
         }
 
-        if (cellOff >= 0) {
-            detCellOff[idx] = cellOff;
-            double minV = 999.0, maxV = 0.0, sumV = 0.0;
-            for (int i = 0; i < 16; i++) {
-                b.cells[i] = tmpCells[i];
-                if (tmpCells[i] > 1.5) {
-                    sumV += tmpCells[i];
-                    if (tmpCells[i] < minV) minV = tmpCells[i];
-                    if (tmpCells[i] > maxV) maxV = tmpCells[i];
-                }
-            }
-            b.voltage = Math.round(sumV * 100.0) / 100.0;
-            b.deltaMv = (maxV >= minV && minV < 10.0) ? (int) Math.round((maxV - minV) * 1000.0) : 0;
+        // 2. NAPIĘCIE CAŁKOWITE I DELTA
+        b.voltage = Math.round(sumV * 100.0) / 100.0;
+        b.deltaMv = (maxV >= minV && minV < 10.0) ? (int) Math.round((maxV - minV) * 1000.0) : 0;
+
+        // 3. SOC (Stan naładowania %) - bajt 141 w ramce 0x02
+        int rawSoc = d[141] & 0xFF;
+        if (rawSoc <= 100) {
+            b.soc = rawSoc;
         }
 
-        // 2. SOC (Stan naładowania %)
-        // W JK02 SOC występuje w bajtach 140-180
-        for (int p = 135; p <= 180 && p < d.length; p++) {
-            int val = d[p] & 0xFF;
-            // Sprawdzamy bajt SOC (1..100)
-            if (val >= 0 && val <= 100) {
-                // Jeśli poprzedzające bajty pasują do struktury JK
-                b.soc = val;
-                break;
-            }
+        // 4. PRĄD (A) i MOC (W)
+        // W serii PB prąd to int32 (Little Endian, krok 0.001A lub 0.01A) na pozycji 126
+        int rawI = (d[126] & 0xFF) | ((d[127] & 0xFF) << 8) | ((d[128] & 0xFF) << 16) | ((d[129] & 0xFF) << 24);
+        double currentA = rawI / 1000.0;
+        if (Math.abs(currentA) > 500) { // Fallback jeśli krok wynosi 0.01A
+            currentA = rawI / 100.0;
         }
+        if (Math.abs(currentA) < 0.1) currentA = 0.0; // Wyciszenie szumu w spoczynku
+        b.current = Math.round(currentA * 100.0) / 100.0;
+        b.power = Math.round(b.voltage * b.current * 10.0) / 10.0;
 
-        // 3. PRĄD (A) i MOC (W)
-        // W JK02 prąd to zazwyczaj int16 lub int32 (ze znakiem, krok 0.01A lub 0.001A)
-        for (int p = 115; p <= 150 && p + 1 < d.length; p += 2) {
-            int rawI = isLittleEndian ? 
-                    (short)((d[p] & 0xFF) | ((d[p + 1] & 0xFF) << 8)) :
-                    (short)(((d[p] & 0xFF) << 8) | (d[p + 1] & 0xFF));
-            
-            // Prąd realistyczny dla magazynu domowego (-300A do +300A)
-            if (rawI != 0 && Math.abs(rawI) <= 30000 && Math.abs(rawI) >= 5) {
-                b.current = Math.round((rawI * 0.01) * 100.0) / 100.0;
-                b.power = Math.round(b.voltage * b.current * 10.0) / 10.0;
-                break;
-            }
-        }
-
-        // 4. TEMPERATURY (Aku i MOS)
-        // Szukamy wartości int16 w zakresie 5°C - 85°C (zapisanych jako 50-850 dla 0.1°C lub 5-85)
-        List<Double> temps = new ArrayList<>();
-        for (int p = 120; p <= 160 && p + 1 < d.length; p += 2) {
-            int t = isLittleEndian ? 
-                    (short)((d[p] & 0xFF) | ((d[p + 1] & 0xFF) << 8)) :
-                    (short)(((d[p] & 0xFF) << 8) | (d[p + 1] & 0xFF));
-            
-            if (t >= 50 && t <= 850) {
-                temps.add(t / 10.0);
-            }
-        }
-        if (temps.size() >= 2) {
-            b.tempBat = temps.get(0);
-            b.tempMos = temps.get(1);
-        } else if (temps.size() == 1) {
-            b.tempBat = temps.get(0);
-            b.tempMos = temps.get(0);
-        }
+        // 5. TEMPERATURY (MOS i AKU)
+        // Pozycje 130 (MOS) oraz 132 (Aku T1) - int16 LE ze znakiem (krok 0.1°C)
+        int tMosRaw = (short) ((d[130] & 0xFF) | ((d[131] & 0xFF) << 8));
+        int tBatRaw = (short) ((d[132] & 0xFF) | ((d[133] & 0xFF) << 8));
+        
+        b.tempMos = (tMosRaw > -500 && tMosRaw < 1500) ? (tMosRaw / 10.0) : 0.0;
+        b.tempBat = (tBatRaw > -500 && tBatRaw < 1500) ? (tBatRaw / 10.0) : 0.0;
     }
 
-    // ===== DIAGNOSTYKA: zrzut ostatniej ramki (dla /api/debug) =====
     public synchronized String getDebugText() {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < 4; i++) {
             byte[] f = lastFrames[i];
             if (f == null) continue;
             sb.append("=== BANK ").append(i + 1).append(" ===\n");
-            sb.append("detected: cellOff=").append(detCellOff[i])
-              .append(" V=").append(banks[i].voltage)
+            sb.append("V=").append(banks[i].voltage)
               .append(" I=").append(banks[i].current)
               .append(" SOC=").append(banks[i].soc)
               .append(" delta=").append(banks[i].deltaMv)
@@ -432,7 +377,7 @@ public class BleBankManager {
             }
             sb.append("\n");
         }
-        if (sb.length() == 0) sb.append("Brak odebranych ramek. Polacz bank BLE, odczekaj 3 sekundy i odswiez.");
+        if (sb.length() == 0) sb.append("Brak ramek.");
         return sb.toString();
     }
 

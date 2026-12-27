@@ -25,6 +25,7 @@ public class BleBankManager {
     private final byte[][] streamBuffers = new byte[4][2048];
     private final int[] streamLens = new int[4];
     private final byte[][] lastFrames = new byte[4][];
+    private final int[] frameCounts = new int[4];
 
     private final List<Map<String, String>> scanResults = new ArrayList<>();
     private final List<HistoryPoint> history = new ArrayList<>();
@@ -95,7 +96,7 @@ public class BleBankManager {
             public void run() {
                 pollNextBank();
                 if (pollBankIndex == 0) recordHistory();
-                mainHandler.postDelayed(this, 350);
+                mainHandler.postDelayed(this, 300);
             }
         }, 1000);
     }
@@ -117,18 +118,13 @@ public class BleBankManager {
             BluetoothGattCharacteristic c = s.getCharacteristic(UUID_CHAR);
             if (c == null) return;
 
-            int prop = c.getProperties();
-            int writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT;
-            if ((prop & BluetoothGattCharacteristic.PROPERTY_WRITE) == 0 &&
-                (prop & BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
-                writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE;
-            }
+            // WYMUSZENIE TRYBU BEZ ODPOWIEDZI (NO_RESPONSE) JAK W WEB BLUETOOTH
+            c.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
 
             if (Build.VERSION.SDK_INT >= 33) {
-                gatt.writeCharacteristic(c, cmd, writeType);
+                gatt.writeCharacteristic(c, cmd, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
             } else {
                 c.setValue(cmd);
-                c.setWriteType(writeType);
                 gatt.writeCharacteristic(c);
             }
         } catch (Exception ignored) {}
@@ -249,10 +245,8 @@ public class BleBankManager {
 
                     @Override
                     public void onDescriptorWrite(BluetoothGatt gatt, BluetoothGattDescriptor descriptor, int status) {
-                        if (status == BluetoothGatt.GATT_SUCCESS) {
-                            // Natychmiast po włączeniu subskrypcji żądamy telemetrii
-                            mainHandler.postDelayed(() -> sendBleCommand(gatt, REQ_POLL_TELEMETRY), 100);
-                        }
+                        // Natychmiast po włączeniu powiadomień zaczynamy pytać o telemetrię
+                        mainHandler.postDelayed(() -> sendBleCommand(gatt, REQ_POLL_TELEMETRY), 150);
                     }
 
                     @Override
@@ -319,6 +313,7 @@ public class BleBankManager {
         }
 
         lastFrames[bankIdx] = frame;
+        frameCounts[bankIdx]++;
         parseFrameJKPB(bankIdx, frame);
     }
 
@@ -342,8 +337,8 @@ public class BleBankManager {
             return;
         }
 
-        // Ramka 0x02: Pomiary telemetryczne
-        if (frameType == 0x02) {
+        // Ramka 0x02 lub 0x01: Pomiary telemetryczne
+        if (frameType == 0x02 || frameType == 0x01) {
             // 1. Napięcia ogniw 1..16 (od bajtu 6, Little Endian, mV)
             double minV = 999.0, maxV = 0.0, sumV = 0.0;
             for (int i = 0; i < 16; i++) {
@@ -394,7 +389,8 @@ public class BleBankManager {
             byte[] f = lastFrames[i];
             if (f == null) continue;
             sb.append("=== BANK ").append(i + 1).append(" (").append(banks[i].name).append(") ===\n");
-            sb.append("V=").append(banks[i].voltage)
+            sb.append("Ramka: typ=0x").append(String.format("%02X", f[4]))
+              .append(" | V=").append(banks[i].voltage)
               .append(" I=").append(banks[i].current)
               .append(" SOC=").append(banks[i].soc)
               .append(" delta=").append(banks[i].deltaMv)

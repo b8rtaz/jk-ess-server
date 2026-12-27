@@ -24,6 +24,11 @@ public class BleBankManager {
     private final BluetoothGatt[] gatts = new BluetoothGatt[4];
     private final byte[][] streamBuffers = new byte[4][1024];
     private final int[] streamLens = new int[4];
+    private final byte[][] lastFrames = new byte[4][];
+    private final int[] detCellOff = new int[4];
+    private final int[] detVOff = new int[4];
+    private final int[] prevCOff = new int[4];
+    private final int[] prevCRaw = new int[4];
 
     private final List<Map<String, String>> scanResults = new ArrayList<>();
     private final List<HistoryPoint> history = new ArrayList<>();
@@ -38,7 +43,6 @@ public class BleBankManager {
     public static final UUID UUID_CHAR = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb");
     public static final UUID UUID_CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
-    // Ramka odpytująca JK02 (rozkaz 0x97)
     private static final byte[] REQ_POLL_FRAME = new byte[]{
             (byte) 0xAA, (byte) 0x55, (byte) 0x90, (byte) 0xEB,
             (byte) 0x97, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -88,18 +92,15 @@ public class BleBankManager {
         for (int i = 0; i < 4; i++) {
             String mac = prefs.getString("mac_" + i, "");
             String name = prefs.getString("name_" + i, "Bank " + (i + 1));
-            if (!mac.isEmpty()) {
-                connectBank(i, mac, name);
-            }
+            if (!mac.isEmpty()) connectBank(i, mac, name);
         }
 
-        // Płynne odpytywanie kolejnego banku co 400 ms
         mainHandler.postDelayed(new Runnable() {
             @Override
             public void run() {
                 pollNextBank();
                 if (pollBankIndex == 0) recordHistory();
-                mainHandler.postDelayed(this, 400);
+                mainHandler.postDelayed(this, 350);
             }
         }, 1000);
     }
@@ -130,10 +131,7 @@ public class BleBankManager {
     private synchronized void recordHistory() {
         double pSum = 0, cSum = 0;
         for (BankData b : banks) {
-            if (b.connected) {
-                pSum += b.power;
-                cSum += b.current;
-            }
+            if (b.connected) { pSum += b.power; cSum += b.current; }
         }
         history.add(new HistoryPoint(System.currentTimeMillis(), pSum, cSum));
         if (history.size() > 150) history.remove(0);
@@ -145,7 +143,6 @@ public class BleBankManager {
         if (scanner == null) return;
 
         stopScan();
-
         synchronized (scanResults) { scanResults.clear(); }
         isScanning = true;
 
@@ -161,15 +158,9 @@ public class BleBankManager {
 
                 String mac = dev.getAddress();
                 String name = dev.getName();
-
                 ScanRecord record = result.getScanRecord();
-                if ((name == null || name.isEmpty()) && record != null) {
-                    name = record.getDeviceName();
-                }
-
-                if (name == null || name.isEmpty()) {
-                    name = "JK-BMS [" + mac.substring(Math.max(0, mac.length() - 5)) + "]";
-                }
+                if ((name == null || name.isEmpty()) && record != null) name = record.getDeviceName();
+                if (name == null || name.isEmpty()) name = "JK-BMS [" + mac.substring(Math.max(0, mac.length() - 5)) + "]";
 
                 synchronized (scanResults) {
                     boolean found = false;
@@ -197,9 +188,7 @@ public class BleBankManager {
 
     public synchronized void stopScan() {
         if (scanner != null && isScanning && activeScanCallback != null) {
-            try {
-                scanner.stopScan(activeScanCallback);
-            } catch (Exception ignored) {}
+            try { scanner.stopScan(activeScanCallback); } catch (Exception ignored) {}
             isScanning = false;
             activeScanCallback = null;
         }
@@ -207,12 +196,10 @@ public class BleBankManager {
 
     public void connectBank(int index, String mac, String name) {
         if (index < 0 || index >= 4 || adapter == null || mac == null || mac.isEmpty()) return;
-
         stopScan();
 
         mainHandler.post(() -> {
             disconnectBank(index);
-
             banks[index].mac = mac;
             banks[index].name = (name != null && !name.isEmpty()) ? name : "Bank " + (index + 1);
             prefs.edit().putString("mac_" + index, mac).putString("name_" + index, banks[index].name).apply();
@@ -239,12 +226,10 @@ public class BleBankManager {
                     @Override
                     public void onServicesDiscovered(BluetoothGatt gatt, int status) {
                         if (status != BluetoothGatt.GATT_SUCCESS) return;
-
                         BluetoothGattService s = gatt.getService(UUID_SERVICE);
                         if (s == null) return;
                         BluetoothGattCharacteristic c = s.getCharacteristic(UUID_CHAR);
                         if (c == null) return;
-
                         gatt.setCharacteristicNotification(c, true);
                         BluetoothGattDescriptor d = c.getDescriptor(UUID_CCCD);
                         if (d != null) {
@@ -269,17 +254,14 @@ public class BleBankManager {
                     }
                 }, BluetoothDevice.TRANSPORT_LE);
             } catch (Exception e) {
-                Log.e(TAG, "Błąd GATT Bank " + index, e);
+                Log.e(TAG, "Blad GATT Bank " + index, e);
             }
         });
     }
 
     public void disconnectBank(int index) {
         if (gatts[index] != null) {
-            try {
-                gatts[index].disconnect();
-                gatts[index].close();
-            } catch (Exception ignored) {}
+            try { gatts[index].disconnect(); gatts[index].close(); } catch (Exception ignored) {}
             gatts[index] = null;
         }
         banks[index].connected = false;
@@ -291,11 +273,9 @@ public class BleBankManager {
         int len = streamLens[bankIdx];
 
         if (len + chunk.length > buf.length) len = 0;
-
         System.arraycopy(chunk, 0, buf, len, chunk.length);
         len += chunk.length;
 
-        // Szukaj nagłówka: 55 AA EB 90
         int head = -1;
         for (int i = 0; i <= len - 4; i++) {
             if ((buf[i] & 0xFF) == 0x55 && (buf[i + 1] & 0xFF) == 0xAA &&
@@ -310,7 +290,6 @@ public class BleBankManager {
             streamLens[bankIdx] = len;
             return;
         }
-
         if (len - head < 300) {
             streamLens[bankIdx] = len;
             return;
@@ -320,9 +299,7 @@ public class BleBankManager {
         System.arraycopy(buf, head, frame, 0, 300);
 
         int checkSum = 0;
-        for (int i = 0; i < 299; i++) {
-            checkSum += (frame[i] & 0xFF);
-        }
+        for (int i = 0; i < 299; i++) checkSum += (frame[i] & 0xFF);
 
         int rem = len - (head + 300);
         if (rem > 0) {
@@ -332,101 +309,153 @@ public class BleBankManager {
             streamLens[bankIdx] = 0;
         }
 
-        // Suma kontrolna musi być zgodna
         if ((checkSum & 0xFF) == (frame[299] & 0xFF)) {
-            dispatchFrame(bankIdx, frame);
+            lastFrames[bankIdx] = frame;
+            parseFrameSmart(bankIdx, frame);
         }
     }
 
-    // Filtr ramek: rozróżnia telemetrię od informacji o urządzeniu
-    private void dispatchFrame(int bankIdx, byte[] d) {
-        // 1. Jeśli bajty 134-135 to litery 'J' i 'K' (0x4A i 0x4B), to ramka info - IGNORUJEMY ją w telemetrii!
-        if ((d[134] & 0xFF) == 0x4A && (d[135] & 0xFF) == 0x4B) {
-            return;
-        }
-
-        // 2. Prawdziwa telemetria: pierwsza cela MUSI mieć realne napięcie (1.5V do 4.5V)
-        int cell1Mv = ((d[41] & 0xFF) << 8) | (d[40] & 0xFF);
-        if (cell1Mv >= 1500 && cell1Mv <= 4500) {
-            parsePbTelemetry(bankIdx, d);
-        }
-    }
-
-    private void parsePbTelemetry(int idx, byte[] d) {
+    // ===== AUTO-DETEKCJA UKLADU DANYCH W RAMCE =====
+    private void parseFrameSmart(int idx, byte[] d) {
         BankData b = banks[idx];
 
-        // 1. Napięcia ogniw 1-16 (od bajtu 40)
-        double minV = 999.0;
-        double maxV = 0.0;
-        double cellSum = 0.0;
-        int activeCells = 0;
+        // 1) Szukamy bloku 16 ogniw: 16 kolejnych wartosci BE w zakresie 1.5-3.7V, o malej roznicy
+        int cellOff = -1;
+        double[] tmpCells = new double[16];
+        long sumMv = 0;
 
-        for (int i = 0; i < 16; i++) {
-            int pos = 40 + (i * 2);
-            int mv = ((d[pos + 1] & 0xFF) << 8) | (d[pos] & 0xFF);
-            double cv = mv / 1000.0;
-
-            if (cv >= 1.5 && cv <= 4.5) {
-                b.cells[i] = cv;
-                cellSum += cv;
-                activeCells++;
-                if (cv < minV) minV = cv;
-                if (cv > maxV) maxV = cv;
-            } else {
-                b.cells[i] = 0.0;
+        for (int start = 8; start <= 246; start += 2) {
+            int ok = 0, min = 0xFFFF, max = 0;
+            double[] tmp = new double[16];
+            boolean fits = true;
+            for (int i = 0; i < 16; i++) {
+                int p = start + (i << 1);
+                if (p + 1 >= 299) { fits = false; break; }
+                int mv = ((d[p] & 0xFF) << 8) | (d[p + 1] & 0xFF);
+                tmp[i] = mv / 1000.0;
+                if (mv >= 1500 && mv <= 3700) {
+                    ok++;
+                    if (mv < min) min = mv;
+                    if (mv > max) max = mv;
+                }
+            }
+            if (fits && ok >= 14 && (max - min) < 800) {
+                cellOff = start;
+                tmpCells = tmp;
+                for (double c : tmp) if (c > 1.0) sumMv += Math.round(c * 1000.0);
+                break;
             }
         }
 
+        if (cellOff < 0) {
+            detCellOff[idx] = -1;
+            return; // nie znaleziono bloku ogniw - zachowaj poprzednie wartosci
+        }
+
+        double minV = 999.0, maxV = 0.0;
+        for (int i = 0; i < 16; i++) {
+            b.cells[i] = tmpCells[i];
+            if (tmpCells[i] > 1.0) {
+                if (tmpCells[i] < minV) minV = tmpCells[i];
+                if (tmpCells[i] > maxV) maxV = tmpCells[i];
+            }
+        }
         b.deltaMv = (maxV > minV && minV < 10.0) ? (int) Math.round((maxV - minV) * 1000.0) : 0;
+        detCellOff[idx] = cellOff;
 
-        // 2. Napięcie całkowite (bajt 118-119)
-        int rawV = ((d[119] & 0xFF) << 8) | (d[118] & 0xFF);
-        double v = rawV / 100.0;
-
-        // Zabezpieczenie: jeśli napięcie z rejestru jest poza zakresem baterii, użyj sumy cel
-        if (v >= 35.0 && v <= 65.0) {
-            b.voltage = v;
-        } else if (activeCells >= 14) {
-            b.voltage = Math.round(cellSum * 100.0) / 100.0;
+        // 2) Napiecie calkowite = suma ogniw (wiarygodne przy 16S)
+        double packV = sumMv / 1000.0;
+        if (packV > 20.0 && packV < 100.0) {
+            b.voltage = Math.round(packV * 100.0) / 100.0;
         }
 
-        // 3. Prąd (bajt 126-127)
-        int rawC = ((d[127] & 0xFF) << 8) | (d[126] & 0xFF);
-        short signedC = (short) rawC;
-        double c;
-        if (Math.abs(signedC * 0.01) < 300.0) {
-            c = signedC * 0.01;
-        } else {
-            int mag = rawC & 0x7FFF;
-            c = ((rawC & 0x8000) != 0 ? -mag : mag) * 0.01;
+        // 3) Zapamietaj pozycje napiecia calkowitego w ramce (do debuga)
+        detVOff[idx] = -1;
+        for (int pos = 32; pos <= 284; pos++) {
+            int v2 = ((d[pos] & 0xFF) << 8) | (d[pos + 1] & 0xFF);
+            if (v2 > 0 && Math.abs(v2 * 0.01 - packV) <= 0.6) { detVOff[idx] = pos; break; }
+            if (pos <= 284) {
+                int v4 = ((d[pos] & 0xFF) << 24) | ((d[pos + 1] & 0xFF) << 16)
+                       | ((d[pos + 2] & 0xFF) << 8) | (d[pos + 3] & 0xFF);
+                if (v4 > 0 && Math.abs(v4 * 0.001 - packV) <= 0.6) { detVOff[idx] = pos + 100000; break; }
+                if (v4 > 0 && Math.abs(v4 * 0.0001 - packV) <= 0.6) { detVOff[idx] = pos + 200000; break; }
+            }
         }
-        b.current = Math.round(c * 100.0) / 100.0;
-        b.power = Math.round(b.voltage * b.current * 10.0) / 10.0;
 
-        // 4. Stan naładowania SOC (bajt 141 lub 140)
-        int soc = d[141] & 0xFF;
-        if (soc > 100 || soc == 0) {
-            int altSoc = d[140] & 0xFF;
-            if (altSoc <= 100 && altSoc > 0) soc = altSoc;
+        // 4) Prad - kandydat MUSI wystapic na tej samej pozycji w 2 kolejnych ramkach (ochrona przed smieciami)
+        int base = (detVOff[idx] > 0 && detVOff[idx] < 100000) ? detVOff[idx] : (cellOff + 32);
+        int cRaw = 0, cOff = -1;
+        for (int pos = base; pos <= Math.min(base + 40, 284); pos++) {
+            int v = (short) (((d[pos] & 0xFF) << 8) | (d[pos + 1] & 0xFF));
+            if (v != 0 && Math.abs(v) <= 10000) { cRaw = v; cOff = pos; break; }
         }
-        b.soc = Math.min(100, Math.max(0, soc));
+        if (cOff >= 0 && prevCOff[idx] == cOff && Math.abs(cRaw - prevCRaw[idx]) <= 500) {
+            b.current = cRaw / 100.0;
+            b.power = Math.round(b.voltage * b.current * 10.0) / 10.0;
+        }
+        prevCOff[idx] = cOff;
+        prevCRaw[idx] = cRaw;
 
-        // 5. Temperatury (bajt 130 Aku, bajt 134 MOS)
-        int rawTB = ((d[131] & 0xFF) << 8) | (d[130] & 0xFF);
-        b.tempBat = parseCleanTemp(rawTB);
+        // 5) SOC - tylko jesli w oknie jest DOKLADNIE jeden bajt 1-100 (bezpieczna heurystyka)
+        int socCand = -1, socCount = 0;
+        for (int pos = cellOff + 32; pos <= cellOff + 100 && pos < 299; pos++) {
+            int v = d[pos] & 0xFF;
+            if (v >= 1 && v <= 100) { socCand = v; socCount++; }
+        }
+        if (socCount == 1) b.soc = socCand;
 
-        int rawTM = ((d[135] & 0xFF) << 8) | (d[134] & 0xFF);
-        b.tempMos = parseCleanTemp(rawTM);
+        // 6) Temperatury - tylko 2 kandydaty int16 BE w zakresie 1.0-90.0 C, oddalone o 4-40 bajtow
+        List<int[]> tCand = new ArrayList<>();
+        for (int pos = cellOff + 32; pos <= 280; pos += 2) {
+            int v = ((d[pos] & 0xFF) << 8) | (d[pos + 1] & 0xFF);
+            if (v >= 10 && v <= 900) tCand.add(new int[]{pos, v});
+        }
+        if (tCand.size() >= 2) {
+            int diff = tCand.get(1)[0] - tCand.get(0)[0];
+            if (diff >= 4 && diff <= 40) {
+                b.tempBat = tCand.get(0)[1] / 10.0;
+                b.tempMos = tCand.get(1)[1] / 10.0;
+            }
+        }
     }
 
-    private double parseCleanTemp(int raw) {
-        double t;
-        if (raw > 1000) t = raw / 10.0;
-        else if (raw > 100 && raw <= 200) t = -(raw - 100);
-        else t = raw;
+    // ===== DIAGNOSTYKA: zrzut ostatniej ramki (dla /api/debug) =====
+    public synchronized String getDebugText() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 4; i++) {
+            byte[] f = lastFrames[i];
+            if (f == null) continue;
+            sb.append("=== BANK ").append(i + 1).append(" ===\n");
+            sb.append("detected: cellOff=").append(detCellOff[i])
+              .append(" vOff=").append(detVOff[i])
+              .append(" V=").append(banks[i].voltage)
+              .append(" I=").append(banks[i].current)
+              .append(" SOC=").append(banks[i].soc)
+              .append(" delta=").append(banks[i].deltaMv)
+              .append(" tBat=").append(banks[i].tempBat)
+              .append(" tMos=").append(banks[i].tempMos).append("\n");
 
-        if (t < -30.0 || t > 100.0) return 25.0; // Wartość domyślna przy błędzie odczytu
-        return Math.round(t * 10.0) / 10.0;
+            for (int r = 0; r < 300; r += 16) {
+                sb.append(String.format(Locale.US, "%03d:", r));
+                for (int c = 0; c < 16 && r + c < 300; c++) {
+                    sb.append(String.format(Locale.US, " %02X", f[r + c]));
+                }
+                sb.append("\n");
+            }
+
+            sb.append("DEC(byte 80-170): ");
+            for (int p = 80; p <= 170; p++) sb.append(p).append("=").append(f[p] & 0xFF).append(" ");
+            sb.append("\n");
+
+            sb.append("I16BE(nonzero 40-280): ");
+            for (int p = 40; p <= 280; p += 2) {
+                int v = ((f[p] & 0xFF) << 8) | (f[p + 1] & 0xFF);
+                if (v != 0) sb.append(p).append("=").append(v).append(" ");
+            }
+            sb.append("\n\n");
+        }
+        if (sb.length() == 0) sb.append("Brak ramek. Polacz bank BLE, poczekaj 5 sekund i odswiez te strone.");
+        return sb.toString();
     }
 
     public synchronized String getStatusJson() {
@@ -473,7 +502,7 @@ public class BleBankManager {
             for (int i = 0; i < scanResults.size(); i++) {
                 if (i > 0) sb.append(",");
                 Map<String, String> m = scanResults.get(i);
-                sb.append(String.format("{\"name\":\"%s\",\"mac\":\"%s\",\"rssi\":%s}", m.get("name"), m.get("mac"), m.get("rssi")));
+                sb.append(String.format(Locale.US, "{\"name\":\"%s\",\"mac\":\"%s\",\"rssi\":%s}", m.get("name"), m.get("mac"), m.get("rssi")));
             }
         }
         sb.append("]");

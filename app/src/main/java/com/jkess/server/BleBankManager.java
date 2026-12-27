@@ -5,8 +5,10 @@ import android.bluetooth.*;
 import android.bluetooth.le.*;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelUuid;
 import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
@@ -31,12 +33,12 @@ public class BleBankManager {
     private ScanCallback activeScanCallback = null;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
-    private static final UUID UUID_SERVICE = UUID.fromString("0000ffe0-0000-1000-8000-00805f9b34fb");
-    private static final UUID UUID_CHAR = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb");
-    private static final UUID UUID_CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
+    public static final UUID UUID_SERVICE = UUID.fromString("0000ffe0-0000-1000-8000-00805f9b34fb");
+    public static final UUID UUID_CHAR = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb");
+    public static final UUID UUID_CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
-    // Ramka aktywacyjna JK02 (pobranie wszystkich danych)
-    private static final byte[] REQ_ALL_DATA = new byte[]{
+    // Ramka odpytująca JK02 (rozkaz 0x97 - wyślij wszystkie dane)
+    private static final byte[] REQ_POLL_FRAME = new byte[]{
             (byte) 0xAA, (byte) 0x55, (byte) 0x90, (byte) 0xEB,
             (byte) 0x97, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -90,13 +92,37 @@ public class BleBankManager {
             }
         }
 
+        // Pętla odpytująca BMS co 1.5 sekundy (KLUCZOWE DLA JK02)
         mainHandler.postDelayed(new Runnable() {
             @Override
             public void run() {
+                pollConnectedBanks();
                 recordHistory();
-                mainHandler.postDelayed(this, 2000);
+                mainHandler.postDelayed(this, 1500);
             }
-        }, 2000);
+        }, 1500);
+    }
+
+    private void pollConnectedBanks() {
+        for (int i = 0; i < 4; i++) {
+            BluetoothGatt gatt = gatts[i];
+            if (gatt != null && banks[i].connected) {
+                try {
+                    BluetoothGattService s = gatt.getService(UUID_SERVICE);
+                    if (s == null) continue;
+                    BluetoothGattCharacteristic c = s.getCharacteristic(UUID_CHAR);
+                    if (c == null) continue;
+
+                    // Obsługa nowego API zapisu dla Android 13/14+
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        gatt.writeCharacteristic(c, REQ_POLL_FRAME, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+                    } else {
+                        c.setValue(REQ_POLL_FRAME);
+                        gatt.writeCharacteristic(c);
+                    }
+                } catch (Exception ignored) {}
+            }
+        }
     }
 
     private synchronized void recordHistory() {
@@ -133,26 +159,44 @@ public class BleBankManager {
 
                 String mac = dev.getAddress();
                 String name = dev.getName();
-                if ((name == null || name.isEmpty()) && result.getScanRecord() != null) {
-                    name = result.getScanRecord().getDeviceName();
+                
+                // Szukanie nazwy w ScanRecord (dla nowych Androidów)
+                ScanRecord record = result.getScanRecord();
+                if ((name == null || name.isEmpty()) && record != null) {
+                    name = record.getDeviceName();
+                }
+
+                // Jeśli nadal brak nazwy, rozpoznaj po UUID serwisu JK BMS
+                if (name == null || name.isEmpty()) {
+                    if (record != null && record.getServiceUuids() != null) {
+                        for (ParcelUuid u : record.getServiceUuids()) {
+                            if (u.getUuid().equals(UUID_SERVICE)) {
+                                name = "JK-BMS (" + mac.substring(Math.max(0, mac.length() - 5)) + ")";
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (name == null || name.isEmpty()) {
+                    name = "BMS [" + mac + "]";
                 }
 
                 synchronized (scanResults) {
-                    boolean updated = false;
+                    boolean found = false;
                     for (Map<String, String> item : scanResults) {
                         if (mac.equalsIgnoreCase(item.get("mac"))) {
-                            // Jeśli nadeszła prawdziwa nazwa urządzenia, zaktualizuj wpis
-                            if (name != null && !name.isEmpty() && "BMS (Szukam nazwy...)".equals(item.get("name"))) {
+                            if (!name.startsWith("BMS [") && item.get("name").startsWith("BMS [")) {
                                 item.put("name", name);
                             }
                             item.put("rssi", String.valueOf(result.getRssi()));
-                            updated = true;
+                            found = true;
                             break;
                         }
                     }
-                    if (!updated) {
+                    if (!found) {
                         Map<String, String> m = new HashMap<>();
-                        m.put("name", (name != null && !name.isEmpty()) ? name : "BMS (Szukam nazwy...)");
+                        m.put("name", name);
                         m.put("mac", mac);
                         m.put("rssi", String.valueOf(result.getRssi()));
                         scanResults.add(m);
@@ -178,10 +222,8 @@ public class BleBankManager {
     public void connectBank(int index, String mac, String name) {
         if (index < 0 || index >= 4 || adapter == null || mac == null || mac.isEmpty()) return;
 
-        // 1. Natychmiast zatrzymaj skaner przed połączeniem (Android 14)
         stopScan();
 
-        // 2. Wymuś połączenie w wątku głównym (Main UI Looper), by zapobiec błędowi GATT 133
         mainHandler.post(() -> {
             disconnectBank(index);
 
@@ -196,8 +238,7 @@ public class BleBankManager {
                     public void onConnectionStateChange(BluetoothGatt gatt, int status, int newState) {
                         if (newState == BluetoothProfile.STATE_CONNECTED) {
                             banks[index].connected = true;
-                            // Krótkie opóźnienie przed odkryciem usług
-                            mainHandler.postDelayed(gatt::discoverServices, 300);
+                            mainHandler.postDelayed(gatt::discoverServices, 400);
                         } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                             banks[index].connected = false;
                         }
@@ -215,39 +256,34 @@ public class BleBankManager {
                         gatt.setCharacteristicNotification(c, true);
                         BluetoothGattDescriptor d = c.getDescriptor(UUID_CCCD);
                         if (d != null) {
-                            d.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
-                            gatt.writeDescriptor(d);
+                            if (Build.VERSION.SDK_INT >= 33) {
+                                gatt.writeDescriptor(d, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                            } else {
+                                d.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                                gatt.writeDescriptor(d);
+                            }
                         }
                     }
 
                     @Override
                     public void onDescriptorWrite(BluetoothGatt gatt, BluetoothGattDescriptor descriptor, int status) {
-                        // Po włączeniu powiadomień wyślij ramkę odpytującą JK02
-                        BluetoothGattService s = gatt.getService(UUID_SERVICE);
-                        if (s != null) {
-                            BluetoothGattCharacteristic c = s.getCharacteristic(UUID_CHAR);
-                            if (c != null) {
-                                c.setValue(REQ_ALL_DATA);
-                                gatt.writeCharacteristic(c);
-                            }
-                        }
+                        // Natychmiast po włączeniu powiadomień wyślij pierwsze zapytanie o dane
+                        pollConnectedBanks();
                     }
 
-                    // Obsługa dla Android 12 i starszych
                     @Override
                     public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic ch) {
                         byte[] val = ch.getValue();
                         if (val != null) processBleData(index, val);
                     }
 
-                    // Obsługa dla Android 13 i 14 (Honor MagicOS 8)
                     @Override
                     public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic ch, byte[] val) {
                         if (val != null) processBleData(index, val);
                     }
                 }, BluetoothDevice.TRANSPORT_LE);
             } catch (Exception e) {
-                Log.e(TAG, "Błąd GATT Bank " + index, e);
+                Log.e(TAG, "Błąd łączenia z bankiem " + index, e);
             }
         });
     }
@@ -289,10 +325,10 @@ public class BleBankManager {
 
     private void parseFrame(int idx, byte[] d) {
         BankData b = banks[idx];
-        int offset = 32; // Seria PB
+        int offset = 32; // Seria PB (32S)
         int cellCount = d[offset + 6] & 0xFF;
         if (cellCount <= 0 || cellCount > 24) {
-            offset = 0; // Standard JK
+            offset = 0; // Seria standardowa 24S
             cellCount = d[6] & 0xFF;
         }
         if (cellCount <= 0 || cellCount > 24) cellCount = 16;

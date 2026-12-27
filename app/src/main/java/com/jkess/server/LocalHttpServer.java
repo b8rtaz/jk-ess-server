@@ -4,18 +4,24 @@ import android.content.Context;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.text.format.Formatter;
+import android.util.Log;
+
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.List;
 
 public class LocalHttpServer extends Thread {
+    private static final String TAG = "LocalHttpServer";
     private static LocalHttpServer instance;
     private final Context ctx;
     private final int port;
     private boolean running = true;
+    private ServerSocket serverSocket;
 
     public LocalHttpServer(Context context, int port) {
-        this.ctx = context;
+        this.ctx = context.getApplicationContext();
         this.port = port;
     }
 
@@ -28,17 +34,29 @@ public class LocalHttpServer extends Thread {
 
     @Override
     public void run() {
-        try (ServerSocket ss = new ServerSocket(port)) {
-            while (running) {
-                Socket cl = ss.accept();
-                new Thread(() -> handleClient(cl)).start();
+        try {
+            serverSocket = new ServerSocket();
+            serverSocket.setReuseAddress(true);
+            serverSocket.bind(new InetSocketAddress(port));
+            Log.d(TAG, "Serwer HTTP wystartowal na porcie: " + port);
+
+            while (running && !serverSocket.isClosed()) {
+                try {
+                    Socket cl = serverSocket.accept();
+                    new Thread(() -> handleClient(cl)).start();
+                } catch (Exception e) {
+                    if (!running) break;
+                }
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            Log.e(TAG, "Blad uruchomienia serwera HTTP", e);
+        }
     }
 
     private void handleClient(Socket s) {
         try (BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
              OutputStream out = s.getOutputStream()) {
+            
             String l = in.readLine();
             if (l == null) return;
             String[] p = l.split(" ");
@@ -49,32 +67,57 @@ public class LocalHttpServer extends Thread {
                 byte[] html = loadAsset("index.html");
                 send(out, "200 OK", "text/html; charset=UTF-8", html);
             } else if (path.startsWith("/api/status")) {
-                send(out, "200 OK", "application/json", BleBankManager.getInstance(ctx).getStatusJson().getBytes(StandardCharsets.UTF_8));
+                String json = BleBankManager.getInstance(ctx).getStatusJson();
+                send(out, "200 OK", "application/json; charset=UTF-8", json.getBytes(StandardCharsets.UTF_8));
             } else if (path.startsWith("/api/scan_results")) {
-                send(out, "200 OK", "application/json", BleBankManager.getInstance(ctx).getScanResultsJson().getBytes(StandardCharsets.UTF_8));
+                String json = BleBankManager.getInstance(ctx).getScanResultsJson();
+                send(out, "200 OK", "application/json; charset=UTF-8", json.getBytes(StandardCharsets.UTF_8));
             } else if (path.startsWith("/api/scan")) {
                 BleBankManager.getInstance(ctx).startScan();
-                send(out, "200 OK", "application/json", "{\"status\":\"ok\"}".getBytes());
+                send(out, "200 OK", "application/json; charset=UTF-8", "{\"status\":\"ok\"}".getBytes(StandardCharsets.UTF_8));
             } else if (path.startsWith("/api/connect")) {
-                Uri u = Uri.parse("http://x" + path);
-                int b = Integer.parseInt(u.getQueryParameter("bank"));
-                BleBankManager.getInstance(ctx).connectBank(b, u.getQueryParameter("mac"), u.getQueryParameter("name"));
-                send(out, "200 OK", "application/json", "{\"status\":\"ok\"}".getBytes());
+                try {
+                    Uri u = Uri.parse("http://localhost" + path);
+                    String bankParam = u.getQueryParameter("bank");
+                    String mac = u.getQueryParameter("mac");
+                    String name = u.getQueryParameter("name");
+                    
+                    int b = (bankParam != null) ? Integer.parseInt(bankParam) : 0;
+                    if (name == null || name.isEmpty()) name = "Bank " + (b + 1);
+
+                    if (mac != null && !mac.isEmpty()) {
+                        BleBankManager.getInstance(ctx).connectBank(b, mac, name);
+                    }
+                    send(out, "200 OK", "application/json; charset=UTF-8", "{\"status\":\"ok\"}".getBytes(StandardCharsets.UTF_8));
+                } catch (Exception e) {
+                    send(out, "400 Bad Request", "application/json; charset=UTF-8", "{\"error\":\"invalid params\"}".getBytes(StandardCharsets.UTF_8));
+                }
             } else if (path.startsWith("/api/disconnect")) {
-                Uri u = Uri.parse("http://x" + path);
-                BleBankManager.getInstance(ctx).disconnectBank(Integer.parseInt(u.getQueryParameter("bank")));
-                send(out, "200 OK", "application/json", "{\"status\":\"ok\"}".getBytes());
+                try {
+                    Uri u = Uri.parse("http://localhost" + path);
+                    String bankParam = u.getQueryParameter("bank");
+                    int b = (bankParam != null) ? Integer.parseInt(bankParam) : 0;
+                    BleBankManager.getInstance(ctx).disconnectBank(b);
+                    send(out, "200 OK", "application/json; charset=UTF-8", "{\"status\":\"ok\"}".getBytes(StandardCharsets.UTF_8));
+                } catch (Exception e) {
+                    send(out, "400 Bad Request", "application/json; charset=UTF-8", "{\"error\":\"invalid params\"}".getBytes(StandardCharsets.UTF_8));
+                }
             } else if (path.startsWith("/api/server")) {
                 String ip = getIp();
-                send(out, "200 OK", "application/json", ("{\"ip\":\"" + ip + "\",\"port\":" + port + "}").getBytes());
+                String res = "{\"ip\":\"" + ip + "\",\"port\":" + port + "}";
+                send(out, "200 OK", "application/json; charset=UTF-8", res.getBytes(StandardCharsets.UTF_8));
             } else {
-                send(out, "404 Not Found", "text/plain", "Not Found".getBytes());
+                send(out, "404 Not Found", "text/plain; charset=UTF-8", "Not Found".getBytes(StandardCharsets.UTF_8));
             }
         } catch (Exception ignored) {}
     }
 
     private void send(OutputStream out, String st, String tp, byte[] b) throws IOException {
-        String h = "HTTP/1.1 " + st + "\r\nContent-Type: " + tp + "\r\nContent-Length: " + b.length + "\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+        String h = "HTTP/1.1 " + st + "\r\n" +
+                   "Content-Type: " + tp + "\r\n" +
+                   "Content-Length: " + b.length + "\r\n" +
+                   "Access-Control-Allow-Origin: *\r\n" +
+                   "Connection: close\r\n\r\n";
         out.write(h.getBytes(StandardCharsets.UTF_8));
         out.write(b);
         out.flush();
@@ -82,7 +125,8 @@ public class LocalHttpServer extends Thread {
 
     private byte[] loadAsset(String name) throws IOException {
         try (InputStream is = ctx.getAssets().open(name); ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
-            byte[] buf = new byte[4096]; int r;
+            byte[] buf = new byte[4096];
+            int r;
             while ((r = is.read(buf)) != -1) bos.write(buf, 0, r);
             return bos.toByteArray();
         }
@@ -90,14 +134,23 @@ public class LocalHttpServer extends Thread {
 
     private String getIp() {
         try {
-            WifiManager wm = (WifiManager) ctx.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-            if (wm != null && wm.getConnectionInfo() != null) {
-                int ip = wm.getConnectionInfo().getIpAddress();
-                if (ip != 0) return Formatter.formatIpAddress(ip);
+            // 1. Priorytet: szukanie adresu Wi-Fi (wlan0)
+            List<NetworkInterface> interfaces = Collections.list(NetworkInterface.getNetworkInterfaces());
+            for (NetworkInterface intf : interfaces) {
+                if (intf.getName().toLowerCase().contains("wlan") || intf.getName().toLowerCase().contains("eth")) {
+                    for (InetAddress addr : Collections.list(intf.getInetAddresses())) {
+                        if (!addr.isLoopbackAddress() && addr instanceof Inet4Address) {
+                            return addr.getHostAddress();
+                        }
+                    }
+                }
             }
-            for (NetworkInterface ni : java.util.Collections.list(NetworkInterface.getNetworkInterfaces())) {
-                for (InetAddress ia : java.util.Collections.list(ni.getInetAddresses())) {
-                    if (!ia.isLoopbackAddress() && ia instanceof Inet4Address) return ia.getHostAddress();
+            // 2. Opcja zapasowa: jakikolwiek IPv4 niebędący loopbackiem
+            for (NetworkInterface intf : interfaces) {
+                for (InetAddress addr : Collections.list(intf.getInetAddresses())) {
+                    if (!addr.isLoopbackAddress() && addr instanceof Inet4Address) {
+                        return addr.getHostAddress();
+                    }
                 }
             }
         } catch (Exception ignored) {}

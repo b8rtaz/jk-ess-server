@@ -286,11 +286,13 @@ function render(){
   const offset = 452 - (452 * (soc / 100));
   const bar = document.getElementById('dialBar');
   bar.style.strokeDashoffset = offset;
+  // Kolor koła: czerwony 0-20%, zielony powyżej 20%
+  bar.style.stroke = soc <= 20 ? '#ef4444' : '#10b981';
   const p = d.power || 0;
   const stateEl = document.getElementById('stateVal');
-  if(p > 15){ stateEl.innerText = t.chg; stateEl.style.color = '#10b981'; bar.style.stroke = '#10b981'; }
-  else if(p < -15){ stateEl.innerText = t.dis; stateEl.style.color = '#0ea5e9'; bar.style.stroke = '#0ea5e9'; }
-  else { stateEl.innerText = t.standby; stateEl.style.color = '#94a3b8'; bar.style.stroke = '#64748b'; }
+  if(p > 15){ stateEl.innerText = t.chg; stateEl.style.color = '#10b981'; }
+  else if(p < -15){ stateEl.innerText = t.dis; stateEl.style.color = '#0ea5e9'; }
+  else { stateEl.innerText = t.standby; stateEl.style.color = '#94a3b8'; }
   document.getElementById('valV').innerText = (d.voltage || 0).toFixed(2) + ' V';
   document.getElementById('valA').innerText = (d.current || 0).toFixed(2) + ' A';
   document.getElementById('valW').innerText = Math.round(d.power || 0) + ' W';

@@ -25,7 +25,8 @@ public class BleBankManager {
     private final boolean[] gattReady = new boolean[4];
     private final byte[][] streamBuffers = new byte[4][2048];
     private final int[] streamLens = new int[4];
-    private final byte[][] lastFrames = new byte[4][];
+    private final byte[][] lastFrame02 = new byte[4][];
+    private final byte[][] lastFrame03 = new byte[4][];
     private final int[] count02 = new int[4];
     private final int[] count03 = new int[4];
     private final String[] lastWriteStatus = new String[4];
@@ -268,7 +269,6 @@ public class BleBankManager {
                     public void onDescriptorWrite(BluetoothGatt gatt, BluetoothGattDescriptor descriptor, int status) {
                         if (status == BluetoothGatt.GATT_SUCCESS) {
                             gattReady[index] = true;
-                            // Od razu po pomyślnej subskrypcji żądamy telemetrii
                             mainHandler.postDelayed(() -> sendBleCommand(index, gatt, REQ_POLL_TELEMETRY), 200);
                         }
                     }
@@ -337,18 +337,18 @@ public class BleBankManager {
             streamLens[bankIdx] = 0;
         }
 
-        lastFrames[bankIdx] = frame;
         parseFrameJKPB(bankIdx, frame);
     }
 
-    // ===== DEKODER RAMEK JK PB =====
+    // ===== PRECYZYJNY DEKODER TELEMETRII JK-PB =====
     private void parseFrameJKPB(int idx, byte[] d) {
         BankData b = banks[idx];
         int frameType = d[4] & 0xFF;
 
-        // Ramka 0x03: Nazwa i info o urządzeniu
+        // Ramka 0x03: Informacje o urządzeniu i nazwa
         if (frameType == 0x03) {
             count03[idx]++;
+            lastFrame03[idx] = d;
             StringBuilder sb = new StringBuilder();
             for (int p = 48; p < 64 && p < d.length; p++) {
                 if (d[p] == 0) break;
@@ -362,59 +362,90 @@ public class BleBankManager {
             return;
         }
 
-        // Ramka 0x02 lub 0x01: Pomiary telemetryczne
+        // Ramka 0x02: Pomiary ogniw, napięcia, prądu, SOC, temperatur
         if (frameType == 0x02 || frameType == 0x01) {
             count02[idx]++;
+            lastFrame02[idx] = d;
 
-            // 1. Napięcia ogniw 1..16 (od bajtu 6, Little Endian, mV)
-            double minV = 999.0, maxV = 0.0, sumV = 0.0;
+            // 1. ODCZYT OGNIW (Big Endian uint16 w mV, od bajtu 6)
+            int cellStart = 6;
+            int validBE = 0, validLE = 0;
             for (int i = 0; i < 16; i++) {
-                int p = 6 + (i * 2);
-                int mv = (d[p] & 0xFF) | ((d[p + 1] & 0xFF) << 8);
+                int p = cellStart + (i * 2);
+                int mvBE = ((d[p] & 0xFF) << 8) | (d[p + 1] & 0xFF);
+                int mvLE = (d[p] & 0xFF) | ((d[p + 1] & 0xFF) << 8);
+                if (mvBE >= 2000 && mvBE <= 4350) validBE++;
+                if (mvLE >= 2000 && mvLE <= 4350) validLE++;
+            }
+
+            boolean isBE = validBE >= validLE;
+            double sumV = 0.0, minV = 999.0, maxV = 0.0;
+            for (int i = 0; i < 16; i++) {
+                int p = cellStart + (i * 2);
+                int mv = isBE ? (((d[p] & 0xFF) << 8) | (d[p + 1] & 0xFF))
+                              : ((d[p] & 0xFF) | ((d[p + 1] & 0xFF) << 8));
                 double v = mv / 1000.0;
                 b.cells[i] = v;
-                if (v > 1.5 && v < 4.5) {
+                if (v >= 1.8 && v <= 4.5) {
                     sumV += v;
                     if (v < minV) minV = v;
                     if (v > maxV) maxV = v;
                 }
             }
 
-            // 2. Napięcie całkowite i Delta
+            // 2. NAPIĘCIE CAŁKOWITE I DELTA
             if (sumV > 20.0) {
                 b.voltage = Math.round(sumV * 100.0) / 100.0;
             }
             b.deltaMv = (maxV >= minV && minV < 10.0) ? (int) Math.round((maxV - minV) * 1000.0) : 0;
 
-            // 3. SOC (Stan naładowania %) - bajt 141
-            int rawSoc = d[141] & 0xFF;
-            if (rawSoc <= 100) {
-                b.soc = rawSoc;
+            // 3. SOC (Stan naładowania %)
+            // W ramce 0x02 szukamy bajtu SOC (0..100) w bloku parametrów (bajty 135-180)
+            for (int pos = 135; pos <= 175 && pos < d.length; pos++) {
+                int val = d[pos] & 0xFF;
+                if (val >= 0 && val <= 100) {
+                    b.soc = val;
+                    break;
+                }
             }
 
-            // 4. Prąd (A) i Moc (W) - bajty 126..129 (int32 Little Endian ze znakiem)
-            int rawI = (d[126] & 0xFF) | ((d[127] & 0xFF) << 8) | ((d[128] & 0xFF) << 16) | ((d[129] & 0xFF) << 24);
-            double currentA = rawI / 1000.0;
-            if (Math.abs(currentA) > 400.0) {
-                currentA = rawI / 100.0;
+            // 4. PRĄD (A) i MOC (W)
+            // Sprawdzamy pole prądu (int32/int16)
+            for (int pos = 120; pos <= 160 && pos + 3 < d.length; pos += 2) {
+                int rawI = isBE ? 
+                    ((d[pos] & 0xFF) << 24) | ((d[pos+1] & 0xFF) << 16) | ((d[pos+2] & 0xFF) << 8) | (d[pos+3] & 0xFF) :
+                    (d[pos] & 0xFF) | ((d[pos+1] & 0xFF) << 8) | ((d[pos+2] & 0xFF) << 16) | ((d[pos+3] & 0xFF) << 24);
+                
+                double cur = rawI / 1000.0;
+                if (Math.abs(cur) > 0.05 && Math.abs(cur) <= 350.0) {
+                    b.current = Math.round(cur * 100.0) / 100.0;
+                    b.power = Math.round(b.voltage * b.current * 10.0) / 10.0;
+                    break;
+                }
             }
-            if (Math.abs(currentA) < 0.08) currentA = 0.0;
-            b.current = Math.round(currentA * 100.0) / 100.0;
-            b.power = Math.round(b.voltage * b.current * 10.0) / 10.0;
 
-            // 5. Temperatury (MOS i AKU)
-            int tMosRaw = (short) ((d[130] & 0xFF) | ((d[131] & 0xFF) << 8));
-            int tBatRaw = (short) ((d[132] & 0xFF) | ((d[133] & 0xFF) << 8));
-            b.tempMos = (tMosRaw > -400 && tMosRaw < 1200) ? (tMosRaw / 10.0) : 0.0;
-            b.tempBat = (tBatRaw > -400 && tBatRaw < 1200) ? (tBatRaw / 10.0) : 0.0;
+            // 5. TEMPERATURY (MOS i AKU)
+            List<Double> temps = new ArrayList<>();
+            for (int pos = 120; pos <= 170 && pos + 1 < d.length; pos += 2) {
+                int rawT = isBE ? (short)(((d[pos] & 0xFF) << 8) | (d[pos+1] & 0xFF))
+                                : (short)((d[pos] & 0xFF) | ((d[pos+1] & 0xFF) << 8));
+                if (rawT >= 50 && rawT <= 850) {
+                    temps.add(rawT / 10.0);
+                }
+            }
+            if (temps.size() >= 2) {
+                b.tempBat = temps.get(0);
+                b.tempMos = temps.get(1);
+            } else if (temps.size() == 1) {
+                b.tempBat = temps.get(0);
+                b.tempMos = temps.get(0);
+            }
         }
     }
 
     public synchronized String getDebugText() {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < 4; i++) {
-            byte[] f = lastFrames[i];
-            if (f == null) continue;
             sb.append("=== BANK ").append(i + 1).append(" (").append(banks[i].name).append(") ===\n");
             sb.append("GATT Ready: ").append(gattReady[i])
               .append(" | Last Write: ").append(lastWriteStatus[i])
@@ -425,15 +456,33 @@ public class BleBankManager {
               .append(" SOC=").append(banks[i].soc)
               .append(" delta=").append(banks[i].deltaMv)
               .append(" tBat=").append(banks[i].tempBat)
-              .append(" tMos=").append(banks[i].tempMos).append("\n");
-            for (int r = 0; r < 300; r += 16) {
-                sb.append(String.format(Locale.US, "%03d:", r));
-                for (int c = 0; c < 16 && r + c < 300; c++) {
-                    sb.append(String.format(Locale.US, " %02X", f[r + c]));
+              .append(" tMos=").append(banks[i].tempMos).append("\n\n");
+
+            if (lastFrame02[i] != null) {
+                sb.append("--- OSTATNIA RAMKA 0x02 (POMIARY TELEMETRII) ---\n");
+                byte[] f = lastFrame02[i];
+                for (int r = 0; r < 300; r += 16) {
+                    sb.append(String.format(Locale.US, "%03d:", r));
+                    for (int c = 0; c < 16 && r + c < 300; c++) {
+                        sb.append(String.format(Locale.US, " %02X", f[r + c]));
+                    }
+                    sb.append("\n");
                 }
                 sb.append("\n");
             }
-            sb.append("\n");
+
+            if (lastFrame03[i] != null) {
+                sb.append("--- OSTATNIA RAMKA 0x03 (DANE URZĄDZENIA) ---\n");
+                byte[] f = lastFrame03[i];
+                for (int r = 0; r < 300; r += 16) {
+                    sb.append(String.format(Locale.US, "%03d:", r));
+                    for (int c = 0; c < 16 && r + c < 300; c++) {
+                        sb.append(String.format(Locale.US, " %02X", f[r + c]));
+                    }
+                    sb.append("\n");
+                }
+                sb.append("\n");
+            }
         }
         if (sb.length() == 0) sb.append("Brak ramek.");
         return sb.toString();

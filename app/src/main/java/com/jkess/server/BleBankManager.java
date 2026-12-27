@@ -8,10 +8,8 @@ import android.content.SharedPreferences;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.ParcelUuid;
 import android.util.Log;
 
-import java.io.ByteArrayOutputStream;
 import java.util.*;
 
 @SuppressLint("MissingPermission")
@@ -24,7 +22,9 @@ public class BleBankManager {
 
     private final BankData[] banks = new BankData[4];
     private final BluetoothGatt[] gatts = new BluetoothGatt[4];
-    private final ByteArrayOutputStream[] buffers = new ByteArrayOutputStream[4];
+    private final byte[][] streamBuffers = new byte[4][1024];
+    private final int[] streamLens = new int[4];
+
     private final List<Map<String, String>> scanResults = new ArrayList<>();
     private final List<HistoryPoint> history = new ArrayList<>();
     private final SharedPreferences prefs;
@@ -32,12 +32,13 @@ public class BleBankManager {
     private boolean isScanning = false;
     private ScanCallback activeScanCallback = null;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private int pollBankIndex = 0;
 
     public static final UUID UUID_SERVICE = UUID.fromString("0000ffe0-0000-1000-8000-00805f9b34fb");
     public static final UUID UUID_CHAR = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb");
     public static final UUID UUID_CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
-    // Ramka odpytująca JK02 (rozkaz 0x97 - wyślij wszystkie dane)
+    // Ramka odpytująca JK02 (rozkaz 0x97)
     private static final byte[] REQ_POLL_FRAME = new byte[]{
             (byte) 0xAA, (byte) 0x55, (byte) 0x90, (byte) 0xEB,
             (byte) 0x97, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -71,7 +72,7 @@ public class BleBankManager {
         this.prefs = ctx.getSharedPreferences("jk_banks", Context.MODE_PRIVATE);
         for (int i = 0; i < 4; i++) {
             banks[i] = new BankData();
-            buffers[i] = new ByteArrayOutputStream();
+            streamLens[i] = 0;
         }
     }
 
@@ -92,36 +93,37 @@ public class BleBankManager {
             }
         }
 
-        // Pętla odpytująca BMS co 1.5 sekundy (KLUCZOWE DLA JK02)
+        // Płynna pętla odpytująca: jeden bank co 350 ms zamiast wszystkich naraz
         mainHandler.postDelayed(new Runnable() {
             @Override
             public void run() {
-                pollConnectedBanks();
-                recordHistory();
-                mainHandler.postDelayed(this, 1500);
+                pollNextBank();
+                if (pollBankIndex == 0) recordHistory();
+                mainHandler.postDelayed(this, 350);
             }
-        }, 1500);
+        }, 1000);
     }
 
-    private void pollConnectedBanks() {
-        for (int i = 0; i < 4; i++) {
-            BluetoothGatt gatt = gatts[i];
-            if (gatt != null && banks[i].connected) {
-                try {
-                    BluetoothGattService s = gatt.getService(UUID_SERVICE);
-                    if (s == null) continue;
-                    BluetoothGattCharacteristic c = s.getCharacteristic(UUID_CHAR);
-                    if (c == null) continue;
+    private void pollNextBank() {
+        int idx = pollBankIndex;
+        pollBankIndex = (pollBankIndex + 1) % 4;
 
-                    // Obsługa nowego API zapisu dla Android 13/14+
-                    if (Build.VERSION.SDK_INT >= 33) {
-                        gatt.writeCharacteristic(c, REQ_POLL_FRAME, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
-                    } else {
-                        c.setValue(REQ_POLL_FRAME);
-                        gatt.writeCharacteristic(c);
-                    }
-                } catch (Exception ignored) {}
-            }
+        BluetoothGatt gatt = gatts[idx];
+        if (gatt != null && banks[idx].connected) {
+            try {
+                BluetoothGattService s = gatt.getService(UUID_SERVICE);
+                if (s == null) return;
+                BluetoothGattCharacteristic c = s.getCharacteristic(UUID_CHAR);
+                if (c == null) return;
+
+                if (Build.VERSION.SDK_INT >= 33) {
+                    gatt.writeCharacteristic(c, REQ_POLL_FRAME, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
+                } else {
+                    c.setValue(REQ_POLL_FRAME);
+                    c.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
+                    gatt.writeCharacteristic(c);
+                }
+            } catch (Exception ignored) {}
         }
     }
 
@@ -134,7 +136,7 @@ public class BleBankManager {
             }
         }
         history.add(new HistoryPoint(System.currentTimeMillis(), pSum, cSum));
-        if (history.size() > 200) history.remove(0);
+        if (history.size() > 150) history.remove(0);
     }
 
     public synchronized void startScan() {
@@ -159,36 +161,20 @@ public class BleBankManager {
 
                 String mac = dev.getAddress();
                 String name = dev.getName();
-                
-                // Szukanie nazwy w ScanRecord (dla nowych Androidów)
+
                 ScanRecord record = result.getScanRecord();
                 if ((name == null || name.isEmpty()) && record != null) {
                     name = record.getDeviceName();
                 }
 
-                // Jeśli nadal brak nazwy, rozpoznaj po UUID serwisu JK BMS
                 if (name == null || name.isEmpty()) {
-                    if (record != null && record.getServiceUuids() != null) {
-                        for (ParcelUuid u : record.getServiceUuids()) {
-                            if (u.getUuid().equals(UUID_SERVICE)) {
-                                name = "JK-BMS (" + mac.substring(Math.max(0, mac.length() - 5)) + ")";
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if (name == null || name.isEmpty()) {
-                    name = "BMS [" + mac + "]";
+                    name = "JK-BMS [" + mac.substring(Math.max(0, mac.length() - 5)) + "]";
                 }
 
                 synchronized (scanResults) {
                     boolean found = false;
                     for (Map<String, String> item : scanResults) {
                         if (mac.equalsIgnoreCase(item.get("mac"))) {
-                            if (!name.startsWith("BMS [") && item.get("name").startsWith("BMS [")) {
-                                item.put("name", name);
-                            }
                             item.put("rssi", String.valueOf(result.getRssi()));
                             found = true;
                             break;
@@ -206,7 +192,7 @@ public class BleBankManager {
         };
 
         scanner.startScan(null, settings, activeScanCallback);
-        mainHandler.postDelayed(this::stopScan, 10000);
+        mainHandler.postDelayed(this::stopScan, 8000);
     }
 
     public synchronized void stopScan() {
@@ -238,10 +224,18 @@ public class BleBankManager {
                     public void onConnectionStateChange(BluetoothGatt gatt, int status, int newState) {
                         if (newState == BluetoothProfile.STATE_CONNECTED) {
                             banks[index].connected = true;
-                            mainHandler.postDelayed(gatt::discoverServices, 400);
+                            // 1. Zażądaj MTU 512, aby odbierać całe ramki 300B bez szatkowania
+                            mainHandler.postDelayed(() -> gatt.requestMtu(512), 200);
                         } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                             banks[index].connected = false;
+                            streamLens[index] = 0;
                         }
+                    }
+
+                    @Override
+                    public void onMtuChanged(BluetoothGatt gatt, int mtu, int status) {
+                        // 2. Odkryj serwisy dopiero po ustaleniu MTU
+                        mainHandler.postDelayed(gatt::discoverServices, 200);
                     }
 
                     @Override
@@ -266,24 +260,18 @@ public class BleBankManager {
                     }
 
                     @Override
-                    public void onDescriptorWrite(BluetoothGatt gatt, BluetoothGattDescriptor descriptor, int status) {
-                        // Natychmiast po włączeniu powiadomień wyślij pierwsze zapytanie o dane
-                        pollConnectedBanks();
-                    }
-
-                    @Override
                     public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic ch) {
                         byte[] val = ch.getValue();
-                        if (val != null) processBleData(index, val);
+                        if (val != null) processIncomingChunk(index, val);
                     }
 
                     @Override
                     public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic ch, byte[] val) {
-                        if (val != null) processBleData(index, val);
+                        if (val != null) processIncomingChunk(index, val);
                     }
                 }, BluetoothDevice.TRANSPORT_LE);
             } catch (Exception e) {
-                Log.e(TAG, "Błąd łączenia z bankiem " + index, e);
+                Log.e(TAG, "Błąd GATT Bank " + index, e);
             }
         });
     }
@@ -297,77 +285,108 @@ public class BleBankManager {
             gatts[index] = null;
         }
         banks[index].connected = false;
+        streamLens[index] = 0;
     }
 
-    private synchronized void processBleData(int bankIdx, byte[] chunk) {
-        ByteArrayOutputStream buf = buffers[bankIdx];
-        buf.write(chunk, 0, chunk.length);
-        byte[] arr = buf.toByteArray();
+    // Stabilny montaż ramki 300B z weryfikacją sumy kontrolnej
+    private synchronized void processIncomingChunk(int bankIdx, byte[] chunk) {
+        byte[] buf = streamBuffers[bankIdx];
+        int len = streamLens[bankIdx];
+
+        if (len + chunk.length > buf.length) {
+            len = 0; // Ochrona przed przepełnieniem
+        }
+
+        System.arraycopy(chunk, 0, buf, len, chunk.length);
+        len += chunk.length;
+
+        // Szukaj nagłówka: 55 AA EB 90
         int head = -1;
-        for (int i = 0; i <= arr.length - 4; i++) {
-            if ((arr[i] & 0xFF) == 0x55 && (arr[i+1] & 0xFF) == 0xAA && (arr[i+2] & 0xFF) == 0xEB && (arr[i+3] & 0xFF) == 0x90) {
+        for (int i = 0; i <= len - 4; i++) {
+            if ((buf[i] & 0xFF) == 0x55 && (buf[i + 1] & 0xFF) == 0xAA &&
+                (buf[i + 2] & 0xFF) == 0xEB && (buf[i + 3] & 0xFF) == 0x90) {
                 head = i;
                 break;
             }
         }
+
         if (head < 0) {
-            if (arr.length > 600) buf.reset();
+            if (len > 400) len = 0;
+            streamLens[bankIdx] = len;
             return;
         }
-        if (arr.length - head < 300) return;
+
+        if (len - head < 300) {
+            streamLens[bankIdx] = len;
+            return;
+        }
+
+        // Mamy pełne 300 bajtów - sprawdzamy sumę kontrolną
         byte[] frame = new byte[300];
-        System.arraycopy(arr, head, frame, 0, 300);
-        buf.reset();
-        int rem = arr.length - (head + 300);
-        if (rem > 0) buf.write(arr, head + 300, rem);
-        parseFrame(bankIdx, frame);
+        System.arraycopy(buf, head, frame, 0, 300);
+
+        int checkSum = 0;
+        for (int i = 0; i < 299; i++) {
+            checkSum += (frame[i] & 0xFF);
+        }
+
+        // Przesuń resztę danych na początek bufora
+        int rem = len - (head + 300);
+        if (rem > 0) {
+            System.arraycopy(buf, head + 300, buf, 0, rem);
+            streamLens[bankIdx] = rem;
+        } else {
+            streamLens[bankIdx] = 0;
+        }
+
+        // Jeśli suma kontrolna się zgadza - parsujemy czyste dane!
+        if ((checkSum & 0xFF) == (frame[299] & 0xFF)) {
+            parsePbFrame(bankIdx, frame);
+        }
     }
 
-    private void parseFrame(int idx, byte[] d) {
+    // Prawdziwe parsowanie ramek JK-PB (PB-100, PB-150, PB-200)
+    private void parsePbFrame(int idx, byte[] d) {
         BankData b = banks[idx];
-        int offset = 32; // Seria PB (32S)
-        int cellCount = d[offset + 6] & 0xFF;
-        if (cellCount <= 0 || cellCount > 24) {
-            offset = 0; // Seria standardowa 24S
-            cellCount = d[6] & 0xFF;
-        }
-        if (cellCount <= 0 || cellCount > 24) cellCount = 16;
 
+        // 1. Napięcia ogniw 1-16 (w serii PB zawsze od bajtu 40, Little Endian, mV)
         double minV = 999.0;
         double maxV = 0.0;
         for (int i = 0; i < 16; i++) {
-            if (i < cellCount) {
-                int pos = (offset == 32 ? 40 : 8) + (i * 2);
-                int mv = ((d[pos+1] & 0xFF) << 8) | (d[pos] & 0xFF);
-                double cv = mv / 1000.0;
+            int pos = 40 + (i * 2);
+            int mv = ((d[pos + 1] & 0xFF) << 8) | (d[pos] & 0xFF);
+            double cv = mv / 1000.0;
+
+            if (cv > 1.5 && cv < 4.5) { // Prawidłowe napięcie ogniwa LiFePO4
                 b.cells[i] = cv;
-                if (cv > 0.5) {
-                    if (cv < minV) minV = cv;
-                    if (cv > maxV) maxV = cv;
-                }
+                if (cv < minV) minV = cv;
+                if (cv > maxV) maxV = cv;
             } else {
                 b.cells[i] = 0.0;
             }
         }
-        b.deltaMv = (maxV > minV && minV < 900.0) ? (int) Math.round((maxV - minV) * 1000.0) : 0;
 
-        int vPos = (offset == 32) ? 118 : 20;
-        int rawV = ((d[vPos+1] & 0xFF) << 8) | (d[vPos] & 0xFF);
+        b.deltaMv = (maxV > minV && minV < 10.0) ? (int) Math.round((maxV - minV) * 1000.0) : 0;
+
+        // 2. Napięcie całkowite baterii (Bajt 118-119, skala 0.01V)
+        int rawV = ((d[119] & 0xFF) << 8) | (d[118] & 0xFF);
         b.voltage = rawV / 100.0;
 
-        int cPos = (offset == 32) ? 126 : 24;
-        short rawC = (short) (((d[cPos+1] & 0xFF) << 8) | (d[cPos] & 0xFF));
+        // 3. Prąd całkowity (Bajt 126-127, signed short, skala 0.01A)
+        short rawC = (short) (((d[127] & 0xFF) << 8) | (d[126] & 0xFF));
         b.current = rawC / 100.0;
         b.power = Math.round(b.voltage * b.current * 10.0) / 10.0;
 
-        int socPos = (offset == 32) ? 141 : 32;
-        b.soc = d[socPos] & 0xFF;
+        // 4. Stan naładowania SOC (Bajt 141)
+        b.soc = d[141] & 0xFF;
+        if (b.soc > 100) b.soc = 100;
 
-        int tBatPos = (offset == 32) ? 130 : 28;
-        b.tempBat = (short) (((d[tBatPos+1] & 0xFF) << 8) | (d[tBatPos] & 0xFF));
+        // 5. Temperatury (Bajt 130 Aku, Bajt 134 MOS)
+        short rawTB = (short) (((d[131] & 0xFF) << 8) | (d[130] & 0xFF));
+        b.tempBat = rawTB > 150 ? (rawTB / 10.0) : rawTB;
 
-        int tMosPos = (offset == 32) ? 134 : 30;
-        b.tempMos = (short) (((d[tMosPos+1] & 0xFF) << 8) | (d[tMosPos] & 0xFF));
+        short rawTM = (short) (((d[135] & 0xFF) << 8) | (d[134] & 0xFF));
+        b.tempMos = rawTM > 150 ? (rawTM / 10.0) : rawTM;
     }
 
     public synchronized String getStatusJson() {
@@ -387,7 +406,7 @@ public class BleBankManager {
                 sb.append(String.format(Locale.US, "%.3f", b.cells[c]));
             }
             sb.append("]}");
-            if (b.connected) {
+            if (b.connected && b.voltage > 20.0) {
                 sumV = Math.max(sumV, b.voltage);
                 sumI += b.current;
                 sumP += b.power;

@@ -105,21 +105,33 @@ public class BleBankManager {
         pollBankIndex = (pollBankIndex + 1) % 4;
         BluetoothGatt gatt = gatts[idx];
         if (gatt != null && banks[idx].connected) {
-            try {
-                BluetoothGattService s = gatt.getService(UUID_SERVICE);
-                if (s == null) return;
-                BluetoothGattCharacteristic c = s.getCharacteristic(UUID_CHAR);
-                if (c == null) return;
-                
-                c.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
-                if (Build.VERSION.SDK_INT >= 33) {
-                    gatt.writeCharacteristic(c, REQ_POLL_TELEMETRY, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
-                } else {
-                    c.setValue(REQ_POLL_TELEMETRY);
-                    gatt.writeCharacteristic(c);
-                }
-            } catch (Exception ignored) {}
+            sendBleCommand(gatt, REQ_POLL_TELEMETRY);
         }
+    }
+
+    private void sendBleCommand(BluetoothGatt gatt, byte[] cmd) {
+        if (gatt == null) return;
+        try {
+            BluetoothGattService s = gatt.getService(UUID_SERVICE);
+            if (s == null) return;
+            BluetoothGattCharacteristic c = s.getCharacteristic(UUID_CHAR);
+            if (c == null) return;
+
+            int prop = c.getProperties();
+            int writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT;
+            if ((prop & BluetoothGattCharacteristic.PROPERTY_WRITE) == 0 &&
+                (prop & BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
+                writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE;
+            }
+
+            if (Build.VERSION.SDK_INT >= 33) {
+                gatt.writeCharacteristic(c, cmd, writeType);
+            } else {
+                c.setValue(cmd);
+                c.setWriteType(writeType);
+                gatt.writeCharacteristic(c);
+            }
+        } catch (Exception ignored) {}
     }
 
     private synchronized void recordHistory() {
@@ -236,6 +248,14 @@ public class BleBankManager {
                     }
 
                     @Override
+                    public void onDescriptorWrite(BluetoothGatt gatt, BluetoothGattDescriptor descriptor, int status) {
+                        if (status == BluetoothGatt.GATT_SUCCESS) {
+                            // Natychmiast po włączeniu subskrypcji żądamy telemetrii
+                            mainHandler.postDelayed(() -> sendBleCommand(gatt, REQ_POLL_TELEMETRY), 100);
+                        }
+                    }
+
+                    @Override
                     public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic ch) {
                         byte[] val = ch.getValue();
                         if (val != null) processIncomingChunk(index, val);
@@ -302,58 +322,70 @@ public class BleBankManager {
         parseFrameJKPB(bankIdx, frame);
     }
 
-    // ===== DEKODER RAMKI TELEMETRYCZNEJ JK PB (0x02) =====
+    // ===== DEKODER RAMEK JK PB =====
     private void parseFrameJKPB(int idx, byte[] d) {
         BankData b = banks[idx];
         int frameType = d[4] & 0xFF;
 
-        // Ignorujemy ramki inne niż pomiarowe (0x02)
-        if (frameType != 0x02) {
+        // Ramka 0x03: Nazwa i info o urządzeniu
+        if (frameType == 0x03) {
+            StringBuilder sb = new StringBuilder();
+            for (int p = 48; p < 64 && p < d.length; p++) {
+                if (d[p] == 0) break;
+                if (d[p] >= 32 && d[p] <= 126) sb.append((char) d[p]);
+            }
+            String autoName = sb.toString().trim();
+            if (!autoName.isEmpty() && (b.name.startsWith("Bank") || b.name.equals("Brak"))) {
+                b.name = autoName;
+                prefs.edit().putString("name_" + idx, autoName).apply();
+            }
             return;
         }
 
-        // 1. NAPIĘCIA OGNIW 1..16 (od bajtu 6, Little Endian, uint16 w mV)
-        double minV = 999.0, maxV = 0.0, sumV = 0.0;
-        for (int i = 0; i < 16; i++) {
-            int p = 6 + (i * 2);
-            int mv = (d[p] & 0xFF) | ((d[p + 1] & 0xFF) << 8);
-            double v = mv / 1000.0;
-            b.cells[i] = v;
-            if (v > 1.5) {
-                sumV += v;
-                if (v < minV) minV = v;
-                if (v > maxV) maxV = v;
+        // Ramka 0x02: Pomiary telemetryczne
+        if (frameType == 0x02) {
+            // 1. Napięcia ogniw 1..16 (od bajtu 6, Little Endian, mV)
+            double minV = 999.0, maxV = 0.0, sumV = 0.0;
+            for (int i = 0; i < 16; i++) {
+                int p = 6 + (i * 2);
+                int mv = (d[p] & 0xFF) | ((d[p + 1] & 0xFF) << 8);
+                double v = mv / 1000.0;
+                b.cells[i] = v;
+                if (v > 1.5 && v < 4.5) {
+                    sumV += v;
+                    if (v < minV) minV = v;
+                    if (v > maxV) maxV = v;
+                }
             }
+
+            // 2. Napięcie całkowite i Delta
+            if (sumV > 20.0) {
+                b.voltage = Math.round(sumV * 100.0) / 100.0;
+            }
+            b.deltaMv = (maxV >= minV && minV < 10.0) ? (int) Math.round((maxV - minV) * 1000.0) : 0;
+
+            // 3. SOC (Stan naładowania %) - bajt 141
+            int rawSoc = d[141] & 0xFF;
+            if (rawSoc <= 100) {
+                b.soc = rawSoc;
+            }
+
+            // 4. Prąd (A) i Moc (W) - bajty 126..129 (int32 Little Endian)
+            int rawI = (d[126] & 0xFF) | ((d[127] & 0xFF) << 8) | ((d[128] & 0xFF) << 16) | ((d[129] & 0xFF) << 24);
+            double currentA = rawI / 1000.0;
+            if (Math.abs(currentA) > 400.0) {
+                currentA = rawI / 100.0;
+            }
+            if (Math.abs(currentA) < 0.08) currentA = 0.0;
+            b.current = Math.round(currentA * 100.0) / 100.0;
+            b.power = Math.round(b.voltage * b.current * 10.0) / 10.0;
+
+            // 5. Temperatury (MOS i AKU)
+            int tMosRaw = (short) ((d[130] & 0xFF) | ((d[131] & 0xFF) << 8));
+            int tBatRaw = (short) ((d[132] & 0xFF) | ((d[133] & 0xFF) << 8));
+            b.tempMos = (tMosRaw > -400 && tMosRaw < 1200) ? (tMosRaw / 10.0) : 0.0;
+            b.tempBat = (tBatRaw > -400 && tBatRaw < 1200) ? (tBatRaw / 10.0) : 0.0;
         }
-
-        // 2. NAPIĘCIE CAŁKOWITE I DELTA
-        b.voltage = Math.round(sumV * 100.0) / 100.0;
-        b.deltaMv = (maxV >= minV && minV < 10.0) ? (int) Math.round((maxV - minV) * 1000.0) : 0;
-
-        // 3. SOC (Stan naładowania %) - bajt 141 w ramce 0x02
-        int rawSoc = d[141] & 0xFF;
-        if (rawSoc <= 100) {
-            b.soc = rawSoc;
-        }
-
-        // 4. PRĄD (A) i MOC (W)
-        // W serii PB prąd to int32 (Little Endian, krok 0.001A lub 0.01A) na pozycji 126
-        int rawI = (d[126] & 0xFF) | ((d[127] & 0xFF) << 8) | ((d[128] & 0xFF) << 16) | ((d[129] & 0xFF) << 24);
-        double currentA = rawI / 1000.0;
-        if (Math.abs(currentA) > 500) { // Fallback jeśli krok wynosi 0.01A
-            currentA = rawI / 100.0;
-        }
-        if (Math.abs(currentA) < 0.1) currentA = 0.0; // Wyciszenie szumu w spoczynku
-        b.current = Math.round(currentA * 100.0) / 100.0;
-        b.power = Math.round(b.voltage * b.current * 10.0) / 10.0;
-
-        // 5. TEMPERATURY (MOS i AKU)
-        // Pozycje 130 (MOS) oraz 132 (Aku T1) - int16 LE ze znakiem (krok 0.1°C)
-        int tMosRaw = (short) ((d[130] & 0xFF) | ((d[131] & 0xFF) << 8));
-        int tBatRaw = (short) ((d[132] & 0xFF) | ((d[133] & 0xFF) << 8));
-        
-        b.tempMos = (tMosRaw > -500 && tMosRaw < 1500) ? (tMosRaw / 10.0) : 0.0;
-        b.tempBat = (tBatRaw > -500 && tBatRaw < 1500) ? (tBatRaw / 10.0) : 0.0;
     }
 
     public synchronized String getDebugText() {
@@ -361,7 +393,7 @@ public class BleBankManager {
         for (int i = 0; i < 4; i++) {
             byte[] f = lastFrames[i];
             if (f == null) continue;
-            sb.append("=== BANK ").append(i + 1).append(" ===\n");
+            sb.append("=== BANK ").append(i + 1).append(" (").append(banks[i].name).append(") ===\n");
             sb.append("V=").append(banks[i].voltage)
               .append(" I=").append(banks[i].current)
               .append(" SOC=").append(banks[i].soc)

@@ -38,20 +38,9 @@ public class BleBankManager {
     public static final UUID CHAR_UUID    = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb");
     public static final UUID CCCD_UUID    = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
-    // Kandydaci komend telemetrii do autodetekcji (JK02 seria PB)
-    private static final byte[] TELEMETRY_CANDIDATE_CMDS = new byte[] {
-            (byte) 0x98, // Główny kandydat telemetrii JK-PB
-            (byte) 0x92, // Alternatywny kod JK02
-            (byte) 0x91, 
-            (byte) 0x93, 
-            (byte) 0x94, 
-            (byte) 0x90, 
-            (byte) 0x02, 
-            (byte) 0x99
-    };
-
-    // Globalnie zablokowany kod komendy po udanym rozpoznaniu ramki 0x02
-    private static volatile Byte globalLockedTelemetryCmd = null;
+    // Jedyne dwie komendy odczytu w protokole JK02 BLE (100% READ-ONLY)
+    private static final byte CMD_DEVICE_INFO = (byte) 0x97; // -> zwraca ramkę 0x03
+    private static final byte CMD_CELL_INFO   = (byte) 0x96; // -> zwraca ramkę 0x01, a potem strumień ramek 0x02
 
     private static BleBankManager instance;
 
@@ -77,6 +66,9 @@ public class BleBankManager {
         public String macAddress = "";
         public String name = "";
         public String model = "";
+        public String hwVersion = "";
+        public String swVersion = "";
+        public String protocol = "JK02_32S";
         public String status = "DISCONNECTED"; // DISCONNECTED, CONNECTING, CONNECTED, ACTIVE
         public double voltage = 0.0;
         public double current = 0.0;
@@ -140,7 +132,7 @@ public class BleBankManager {
             banks[bankIndex].getData().name = name.trim();
         }
 
-        long startDelay = bankIndex * 400L;
+        long startDelay = bankIndex * 450L;
         mainHandler.postDelayed(() -> banks[bankIndex].connect(), startDelay);
     }
 
@@ -155,6 +147,8 @@ public class BleBankManager {
         banks[bankIndex].setMacAddress("");
         banks[bankIndex].getData().name = "";
         banks[bankIndex].getData().model = "";
+        banks[bankIndex].getData().hwVersion = "";
+        banks[bankIndex].getData().swVersion = "";
         banks[bankIndex].getData().status = "DISCONNECTED";
     }
 
@@ -250,19 +244,28 @@ public class BleBankManager {
         for (int i = 0; i < 4; i++) {
             if (i > 0) sb.append(",");
             BankData d = banks[i].getData();
+            boolean conn = "ACTIVE".equals(d.status) || "CONNECTED".equals(d.status);
+
             sb.append("{");
             sb.append("\"index\":").append(d.index).append(",");
             sb.append("\"mac\":\"").append(escapeJson(d.macAddress)).append("\",");
             sb.append("\"name\":\"").append(escapeJson(d.name)).append("\",");
             sb.append("\"model\":\"").append(escapeJson(d.model)).append("\",");
             sb.append("\"status\":\"").append(d.status).append("\",");
-            sb.append("\"voltage\":").append(d.voltage).append(",");
-            sb.append("\"current\":").append(d.current).append(",");
-            sb.append("\"power\":").append(d.power).append(",");
+            sb.append("\"connected\":").append(conn).append(",");
+            sb.append("\"voltage\":").append(String.format(Locale.US, "%.2f", d.voltage)).append(",");
+            sb.append("\"v\":").append(String.format(Locale.US, "%.2f", d.voltage)).append(",");
+            sb.append("\"current\":").append(String.format(Locale.US, "%.2f", d.current)).append(",");
+            sb.append("\"i\":").append(String.format(Locale.US, "%.2f", d.current)).append(",");
+            sb.append("\"power\":").append(String.format(Locale.US, "%.0f", d.power)).append(",");
+            sb.append("\"p\":").append(String.format(Locale.US, "%.0f", d.power)).append(",");
             sb.append("\"soc\":").append(d.soc).append(",");
             sb.append("\"deltaMv\":").append(d.deltaMv).append(",");
-            sb.append("\"tempBattery\":").append(d.tempBattery).append(",");
-            sb.append("\"tempMos\":").append(d.tempMos).append(",");
+            sb.append("\"delta\":").append(d.deltaMv).append(",");
+            sb.append("\"tempBattery\":").append(String.format(Locale.US, "%.1f", d.tempBattery)).append(",");
+            sb.append("\"tBat\":").append(String.format(Locale.US, "%.1f", d.tempBattery)).append(",");
+            sb.append("\"tempMos\":").append(String.format(Locale.US, "%.1f", d.tempMos)).append(",");
+            sb.append("\"tMos\":").append(String.format(Locale.US, "%.1f", d.tempMos)).append(",");
             sb.append("\"cellCount\":").append(d.cellCount).append(",");
             sb.append("\"lastUpdated\":").append(d.lastUpdated).append(",");
             sb.append("\"cells\":[");
@@ -273,7 +276,7 @@ public class BleBankManager {
             sb.append("]");
             sb.append("}");
 
-            if ("ACTIVE".equals(d.status) || "CONNECTED".equals(d.status)) {
+            if ("ACTIVE".equals(d.status)) {
                 if (d.voltage > totalV) totalV = d.voltage;
                 totalI += d.current;
                 totalP += d.power;
@@ -287,7 +290,7 @@ public class BleBankManager {
         int avgSoc = activeCount > 0 ? (socSum / activeCount) : 0;
         sb.append("\"summary\":{");
         sb.append("\"totalVoltage\":").append(String.format(Locale.US, "%.2f", totalV)).append(",");
-        sb.append("\"totalCurrent\":").append(String.format(Locale.US, "%.1f", totalI)).append(",");
+        sb.append("\"totalCurrent\":").append(String.format(Locale.US, "%.2f", totalI)).append(",");
         sb.append("\"totalPower\":").append(String.format(Locale.US, "%.0f", totalP)).append(",");
         sb.append("\"avgSoc\":").append(avgSoc).append(",");
         sb.append("\"maxDeltaMv\":").append(maxDelta).append(",");
@@ -300,11 +303,7 @@ public class BleBankManager {
 
     public String getDebugText() {
         StringBuilder sb = new StringBuilder();
-        sb.append("=== JK ESS SERVER BLE DIAGNOSTICS ===\n");
-        sb.append("Global Locked Telemetry Cmd: ")
-                .append(globalLockedTelemetryCmd != null ? String.format("0x%02X", globalLockedTelemetryCmd) : "AUTO-PROBING")
-                .append("\n\n");
-
+        sb.append("=== JK ESS SERVER BLE DIAGNOSTICS (JK02: 0x97 -> 0x96 STREAM) ===\n\n");
         for (int i = 0; i < 4; i++) {
             sb.append(banks[i].getDebugInfo()).append("\n");
         }
@@ -316,6 +315,7 @@ public class BleBankManager {
         return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "");
     }
 
+    // Generator komend JK02 (20 bajtów, ostatni bajt = suma CRC)
     public static byte[] buildQueryCommand(byte cmdType) {
         byte[] cmd = new byte[20];
         cmd[0] = (byte) 0xAA;
@@ -331,6 +331,28 @@ public class BleBankManager {
         return cmd;
     }
 
+    private static int getUInt16LE(byte[] b, int off) {
+        return (b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8);
+    }
+
+    private static short getInt16LE(byte[] b, int off) {
+        return (short) ((b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8));
+    }
+
+    private static long getUInt32LE(byte[] b, int off) {
+        return ((long) (b[off] & 0xFF)) |
+               ((long) (b[off + 1] & 0xFF) << 8) |
+               ((long) (b[off + 2] & 0xFF) << 16) |
+               ((long) (b[off + 3] & 0xFF) << 24);
+    }
+
+    private static int getInt32LE(byte[] b, int off) {
+        return (b[off] & 0xFF) |
+               ((b[off + 1] & 0xFF) << 8) |
+               ((b[off + 2] & 0xFF) << 16) |
+               ((b[off + 3] & 0xFF) << 24);
+    }
+
     private class BankConnection {
         private final int bankIndex;
         private String macAddress = "";
@@ -338,34 +360,36 @@ public class BleBankManager {
         private BluetoothGattCharacteristic notifyChar;
         private final BankData bankData;
 
-        private boolean isConnecting = false;
-        private boolean isConnected = false;
-        private boolean gattReady = false;
-        private boolean isDeviceQueried = false;
+        private volatile boolean isConnected = false;
+        private volatile boolean gattReady = false;
+        private volatile boolean hasReceived03 = false;
+        private volatile boolean hasSent96 = false;
+        private volatile long lastCommandTime = 0;
+        private volatile long lastFrame02Time = 0;
+        private volatile byte lastSentCommand = 0;
 
-        private int candidateIndex = 0;
-        private byte lastSentCommand = (byte) 0x97;
-
-        private final byte[] frameBuffer = new byte[1024];
+        private final byte[] frameBuffer = new byte[2048];
         private int frameBufferLen = 0;
 
         private int countFrame01 = 0;
         private int countFrame02 = 0;
         private int countFrame03 = 0;
         private int countOtherFrames = 0;
+        private int countCrcErrors = 0;
+        private long totalRxBytes = 0;
         private String lastWriteResult = "NONE";
 
         private final byte[] lastFrame01 = new byte[300];
         private final byte[] lastFrame02 = new byte[300];
         private final byte[] lastFrame03 = new byte[300];
 
-        private final Runnable pollRunnable = new Runnable() {
+        private final Runnable watchdogRunnable = new Runnable() {
             @Override
             public void run() {
                 if (isConnected && gattReady) {
-                    sendNextPoll();
+                    checkAndSendCommand();
                 }
-                mainHandler.postDelayed(this, 2000);
+                mainHandler.postDelayed(this, 1500);
             }
         };
 
@@ -387,7 +411,6 @@ public class BleBankManager {
             if (bluetoothAdapter == null || macAddress.isEmpty()) return;
             disconnect();
 
-            isConnecting = true;
             bankData.status = "CONNECTING";
             Log.d(TAG, "Bank " + (bankIndex + 1) + " connecting to " + macAddress);
 
@@ -405,11 +428,13 @@ public class BleBankManager {
         }
 
         public synchronized void disconnect() {
-            mainHandler.removeCallbacks(pollRunnable);
+            mainHandler.removeCallbacks(watchdogRunnable);
             isConnected = false;
-            isConnecting = false;
             gattReady = false;
-            isDeviceQueried = false;
+            hasReceived03 = false;
+            hasSent96 = false;
+            lastCommandTime = 0;
+            lastFrame02Time = 0;
             notifyChar = null;
             frameBufferLen = 0;
 
@@ -447,7 +472,7 @@ public class BleBankManager {
             g.setCharacteristicNotification(notifyChar, true);
             BluetoothGattDescriptor descriptor = notifyChar.getDescriptor(CCCD_UUID);
             if (descriptor != null) {
-                boolean writeOk = false;
+                boolean writeOk;
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     int res = g.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
                     writeOk = (res == BluetoothStatusCodes.SUCCESS);
@@ -457,42 +482,52 @@ public class BleBankManager {
                 }
 
                 if (!writeOk) {
-                    Log.w(TAG, "Bank " + (bankIndex + 1) + " writeDescriptor returned false, retrying in 300ms");
-                    mainHandler.postDelayed(() -> enableNotifications(g), 300);
+                    Log.w(TAG, "Bank " + (bankIndex + 1) + " writeDescriptor busy, retrying in 350ms");
+                    mainHandler.postDelayed(() -> enableNotifications(g), 350);
                 }
             }
 
+            // Timeout bezpieczeństwa jeśli Android zgubi callback onDescriptorWrite
             mainHandler.postDelayed(() -> {
                 if (isConnected && !gattReady) {
-                    Log.i(TAG, "Bank " + (bankIndex + 1) + " Auto-ready timeout fallback activated");
+                    Log.i(TAG, "Bank " + (bankIndex + 1) + " Auto-ready fallback activated");
                     gattReady = true;
-                    startPollingLoop();
+                    startWatchdog();
                 }
             }, 1200);
         }
 
-        private void startPollingLoop() {
-            mainHandler.removeCallbacks(pollRunnable);
-            long startOffset = (bankIndex * 500L) + 200L;
-            mainHandler.postDelayed(pollRunnable, startOffset);
+        private void startWatchdog() {
+            mainHandler.removeCallbacks(watchdogRunnable);
+            long startOffset = (bankIndex * 350L) + 200L;
+            mainHandler.postDelayed(watchdogRunnable, startOffset);
         }
 
-        private void sendNextPoll() {
+        private void checkAndSendCommand() {
+            long now = System.currentTimeMillis();
+
+            if (!hasReceived03) {
+                // Krok 1: Pobierz ramkę 0x03 (Device Info) komendą 0x97
+                if (now - lastCommandTime >= 3500) {
+                    writeCommand(CMD_DEVICE_INFO);
+                }
+            } else if (!hasSent96) {
+                // Krok 2: Uruchom strumień telemetrii komendą 0x96 (zwróci 0x01, a potem strumień 0x02)
+                hasSent96 = true;
+                writeCommand(CMD_CELL_INFO);
+            } else if (now - lastFrame02Time >= 4500 && now - lastCommandTime >= 3500) {
+                // Krok 3: Keep-alive - ponów 0x96 tylko jeśli od 4.5s nie dotarła żadna ramka 0x02
+                writeCommand(CMD_CELL_INFO);
+            }
+            // Jeśli ramki 0x02 płyną na bieżąco (< 4.5s), NIC nie wysyłamy (nie przerywamy strumienia!)
+        }
+
+        private void writeCommand(byte cmd) {
             if (gatt == null || notifyChar == null || !gattReady) return;
 
-            byte cmdToSend;
-            if (!isDeviceQueried) {
-                cmdToSend = (byte) 0x97;
-                isDeviceQueried = true;
-            } else if (globalLockedTelemetryCmd != null) {
-                cmdToSend = globalLockedTelemetryCmd;
-            } else {
-                cmdToSend = TELEMETRY_CANDIDATE_CMDS[candidateIndex % TELEMETRY_CANDIDATE_CMDS.length];
-                candidateIndex++;
-            }
-
-            lastSentCommand = cmdToSend;
-            byte[] packet = buildQueryCommand(cmdToSend);
+            lastSentCommand = cmd;
+            lastCommandTime = System.currentTimeMillis();
+            byte[] packet = buildQueryCommand(cmd);
 
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -504,6 +539,7 @@ public class BleBankManager {
                     boolean ok = gatt.writeCharacteristic(notifyChar);
                     lastWriteResult = ok ? "LEGACY_OK" : "LEGACY_FAIL";
                 }
+                Log.d(TAG, "Bank " + (bankIndex + 1) + " sent 0x" + String.format("%02X", cmd) + " -> " + lastWriteResult);
             } catch (Exception e) {
                 lastWriteResult = "ERR_" + e.getMessage();
             }
@@ -514,18 +550,20 @@ public class BleBankManager {
             public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     isConnected = true;
-                    isConnecting = false;
                     gattReady = false;
-                    isDeviceQueried = false;
+                    hasReceived03 = false;
+                    hasSent96 = false;
+                    lastCommandTime = 0;
+                    lastFrame02Time = 0;
+                    frameBufferLen = 0;
                     bankData.status = "CONNECTED";
                     Log.d(TAG, "Bank " + (bankIndex + 1) + " connected. Discovering services...");
                     g.discoverServices();
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     isConnected = false;
-                    isConnecting = false;
                     gattReady = false;
                     bankData.status = "DISCONNECTED";
-                    Log.w(TAG, "Bank " + (bankIndex + 1) + " disconnected. Scheduling reconnect...");
+                    Log.w(TAG, "Bank " + (bankIndex + 1) + " disconnected (status=" + status + "). Reconnecting...");
                     scheduleReconnect(3000);
                 }
             }
@@ -540,9 +578,9 @@ public class BleBankManager {
             @Override
             public void onDescriptorWrite(BluetoothGatt g, BluetoothGattDescriptor descriptor, int status) {
                 if (status == BluetoothGatt.GATT_SUCCESS) {
-                    Log.d(TAG, "Bank " + (bankIndex + 1) + " Notifications enabled successfully.");
+                    Log.d(TAG, "Bank " + (bankIndex + 1) + " CCCD enabled.");
                     gattReady = true;
-                    startPollingLoop();
+                    startWatchdog();
                 }
             }
 
@@ -554,6 +592,7 @@ public class BleBankManager {
                 }
             }
 
+            // Android 13+ (API 33+)
             public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic ch, byte[] value) {
                 if (value != null && value.length > 0) {
                     onDataReceived(value);
@@ -562,14 +601,23 @@ public class BleBankManager {
         };
 
         private synchronized void onDataReceived(byte[] chunk) {
+            totalRxBytes += chunk.length;
+
             if (frameBufferLen + chunk.length > frameBuffer.length) {
-                frameBufferLen = 0;
+                // Zachowaj ostatnie 300 bajtów przy przepełnieniu
+                if (frameBufferLen > 300) {
+                    System.arraycopy(frameBuffer, frameBufferLen - 300, frameBuffer, 0, 300);
+                    frameBufferLen = 300;
+                } else {
+                    frameBufferLen = 0;
+                }
             }
 
             System.arraycopy(chunk, 0, frameBuffer, frameBufferLen, chunk.length);
             frameBufferLen += chunk.length;
 
-            while (frameBufferLen >= 300) {
+            // Składanie ramek 300B z walidacją nagłówka, typu i sumy kontrolnej CRC
+            while (frameBufferLen >= 4) {
                 int headerIdx = -1;
                 for (int i = 0; i <= frameBufferLen - 4; i++) {
                     if ((frameBuffer[i] & 0xFF) == 0x55 &&
@@ -582,7 +630,10 @@ public class BleBankManager {
                 }
 
                 if (headerIdx == -1) {
-                    frameBufferLen = 0;
+                    // Zachowaj maksymalnie 3 ostatnie bajty (na wypadek podziału nagłówka między paczki BLE)
+                    int keep = Math.min(3, frameBufferLen);
+                    System.arraycopy(frameBuffer, frameBufferLen - keep, frameBuffer, 0, keep);
+                    frameBufferLen = keep;
                     break;
                 }
 
@@ -591,8 +642,37 @@ public class BleBankManager {
                     frameBufferLen -= headerIdx;
                 }
 
+                if (frameBufferLen < 5) {
+                    break; // Czekaj na bajt typu ramki
+                }
+
+                int frameType = frameBuffer[4] & 0xFF;
+                if (frameType != 0x01 && frameType != 0x02 && frameType != 0x03) {
+                    // Krótka ramka ACK/statusowa (np. 0xC8) - pomiń sam nagłówek, nie niszcz kolejnej ramki!
+                    countOtherFrames++;
+                    System.arraycopy(frameBuffer, 4, frameBuffer, 0, frameBufferLen - 4);
+                    frameBufferLen -= 4;
+                    continue;
+                }
+
                 if (frameBufferLen < 300) {
-                    break;
+                    break; // Czekaj na resztę 300-bajtowej ramki
+                }
+
+                // Weryfikacja sumy kontrolnej CRC (bajt 299 = suma bajtów 0..298 & 0xFF)
+                int calcCrc = 0;
+                for (int i = 0; i < 299; i++) {
+                    calcCrc += (frameBuffer[i] & 0xFF);
+                }
+                calcCrc &= 0xFF;
+                int frameCrc = frameBuffer[299] & 0xFF;
+
+                if (calcCrc != frameCrc) {
+                    // Uszkodzona paczka lub fałszywy nagłówek - przesuń tylko o 4 bajty i szukaj dalej
+                    countCrcErrors++;
+                    System.arraycopy(frameBuffer, 4, frameBuffer, 0, frameBufferLen - 4);
+                    frameBufferLen -= 4;
+                    continue;
                 }
 
                 byte[] fullFrame = new byte[300];
@@ -609,48 +689,45 @@ public class BleBankManager {
             int frameType = frame[4] & 0xFF;
 
             if (frameType == 0x02) {
+                // === RAMKA 0x02: LIVE TELEMETRIA (OGNIWA, NAPIĘCIE, PRĄD, SOC, TEMPERATURY) ===
                 countFrame02++;
+                lastFrame02Time = System.currentTimeMillis();
                 System.arraycopy(frame, 0, lastFrame02, 0, 300);
-
-                if (globalLockedTelemetryCmd == null) {
-                    globalLockedTelemetryCmd = lastSentCommand;
-                    Log.i(TAG, "Bank " + (bankIndex + 1) + " SUCCESS! Locked telemetry command to 0x" +
-                            String.format("%02X", globalLockedTelemetryCmd));
-                }
-
                 parseTelemetryFrame02(frame);
 
             } else if (frameType == 0x03) {
+                // === RAMKA 0x03: DANE URZĄDZENIA (MODEL, WERSJA SW/HW, NAZWA) ===
                 countFrame03++;
                 System.arraycopy(frame, 0, lastFrame03, 0, 300);
                 parseDeviceInfoFrame03(frame);
 
+                if (!hasReceived03) {
+                    hasReceived03 = true;
+                    // Zaraz po odebraniu 0x03 wyślij 0x96 z krótkim opóźnieniem 400ms
+                    mainHandler.postDelayed(() -> {
+                        if (isConnected && gattReady && !hasSent96) {
+                            hasSent96 = true;
+                            writeCommand(CMD_CELL_INFO);
+                        }
+                    }, 400);
+                }
+
             } else if (frameType == 0x01) {
+                // === RAMKA 0x01: USTAWIENIA / PROGI OVP/UVP (IGNOROWANA DLA TELEMETRII) ===
                 countFrame01++;
                 System.arraycopy(frame, 0, lastFrame01, 0, 300);
-
-            } else {
-                countOtherFrames++;
             }
         }
 
         private void parseTelemetryFrame02(byte[] frame) {
+            // 1. Napięcia ogniw 1..16 (bajty 6..37, uint16 LE w mV - identyczne w JK02_24S i JK02_32S)
             double sumVolts = 0.0;
             int validCells = 0;
             int minMv = 99999;
             int maxMv = 0;
 
             for (int i = 0; i < 16; i++) {
-                int offset = 6 + (i * 2);
-                int mv = (frame[offset] & 0xFF) | ((frame[offset + 1] & 0xFF) << 8);
-
-                if (mv < 1000 || mv > 5000) {
-                    int mvBe = ((frame[offset] & 0xFF) << 8) | (frame[offset + 1] & 0xFF);
-                    if (mvBe >= 2000 && mvBe <= 4500) {
-                        mv = mvBe;
-                    }
-                }
-
+                int mv = getUInt16LE(frame, 6 + (i * 2));
                 if (mv >= 1000 && mv <= 5000) {
                     double v = mv / 1000.0;
                     bankData.cellVoltages[i] = v;
@@ -664,27 +741,67 @@ public class BleBankManager {
             }
 
             bankData.cellCount = validCells > 0 ? validCells : 16;
-            bankData.voltage = Math.round(sumVolts * 100.0) / 100.0;
-            bankData.deltaMv = (maxMv >= minMv && minMv > 0) ? (maxMv - minMv) : 0;
+            bankData.deltaMv = (validCells > 0 && maxMv >= minMv) ? (maxMv - minMv) : 0;
 
-            int rawCurrent = (frame[126] & 0xFF) |
-                    ((frame[127] & 0xFF) << 8) |
-                    ((frame[128] & 0xFF) << 16) |
-                    ((frame[129] & 0xFF) << 24);
+            // 2. Autodetekcja układu ramki: JK02_32S (offset = 32, wszystkie v11+/PB) vs JK02_24S (offset = 0)
+            long v32Mv = getUInt32LE(frame, 150); // 118 + 32
+            long v24Mv = getUInt32LE(frame, 118); // 118 + 0
+            double sumMv = sumVolts * 1000.0;
 
-            double currentA = (Math.abs(rawCurrent) > 50000) ? (rawCurrent / 1000.0) : (rawCurrent / 100.0);
-            bankData.current = Math.round(currentA * 10.0) / 10.0;
+            int off = 32; // Domyślnie JK02_32S dla serii JK-PB (SW 15.42 / 19.36)
+            if (sumMv > 5000) {
+                boolean match32 = Math.abs(v32Mv - sumMv) < 3000;
+                boolean match24 = Math.abs(v24Mv - sumMv) < 3000;
+                if (match32) {
+                    off = 32;
+                } else if (match24) {
+                    off = 0;
+                }
+            }
+            bankData.protocol = (off == 32) ? "JK02_32S" : "JK02_24S";
+
+            // 3. Napięcie całkowite pakietu (bajty 150..153 dla 32S, uint32 LE, mV)
+            long packMv = getUInt32LE(frame, 118 + off);
+            if (packMv >= 10000 && packMv <= 120000) {
+                bankData.voltage = Math.round((packMv / 1000.0) * 100.0) / 100.0;
+            } else {
+                bankData.voltage = Math.round(sumVolts * 100.0) / 100.0;
+            }
+
+            // 4. Prąd (bajty 158..161 dla 32S, int32 LE, mA, + ładowanie / - rozładowanie)
+            int rawCurrentMa = getInt32LE(frame, 126 + off);
+            double currentA = rawCurrentMa / 1000.0;
+            bankData.current = Math.round(currentA * 100.0) / 100.0;
+
+            // 5. Moc ze znakiem (+ ładowanie / - rozładowanie)
             bankData.power = Math.round(bankData.voltage * bankData.current);
 
-            short rawMos = (short) ((frame[130] & 0xFF) | ((frame[131] & 0xFF) << 8));
-            short rawT1  = (short) ((frame[132] & 0xFF) | ((frame[133] & 0xFF) << 8));
-            short rawT2  = (short) ((frame[134] & 0xFF) | ((frame[135] & 0xFF) << 8));
+            // 6. Temperatury (int16 LE, 0.1 °C): MOS = 144..145, T1 = 162..163, T2 = 164..165 (dla 32S)
+            short rawMos = getInt16LE(frame, 112 + off);
+            short rawT1  = getInt16LE(frame, 130 + off);
+            short rawT2  = getInt16LE(frame, 132 + off);
 
-            bankData.tempMos = (rawMos > -400 && rawMos < 1200) ? (rawMos / 10.0) : 0.0;
-            bankData.tempBattery = (rawT1 > -400 && rawT1 < 1200) ? (rawT1 / 10.0) : 0.0;
+            if (rawMos > -400 && rawMos < 1200) {
+                bankData.tempMos = Math.round(rawMos) / 10.0;
+            }
 
-            int soc = frame[141] & 0xFF;
-            bankData.soc = Math.min(soc, 100);
+            boolean t1Valid = (rawT1 > -400 && rawT1 < 1200 && rawT1 != 0);
+            boolean t2Valid = (rawT2 > -400 && rawT2 < 1200 && rawT2 != 0);
+            if (t1Valid && t2Valid) {
+                bankData.tempBattery = Math.max(rawT1, rawT2) / 10.0;
+            } else if (t1Valid) {
+                bankData.tempBattery = rawT1 / 10.0;
+            } else if (t2Valid) {
+                bankData.tempBattery = rawT2 / 10.0;
+            } else if (rawT1 == 0 && rawT2 == 0) {
+                bankData.tempBattery = 0.0;
+            }
+
+            // 7. SOC (bajt 173 dla 32S, uint8 0..100%)
+            int soc = frame[141 + off] & 0xFF;
+            if (soc <= 100) {
+                bankData.soc = soc;
+            }
 
             bankData.lastUpdated = System.currentTimeMillis();
             bankData.status = "ACTIVE";
@@ -692,18 +809,21 @@ public class BleBankManager {
 
         private void parseDeviceInfoFrame03(byte[] frame) {
             try {
+                // Model: bajty 6..21
                 String model = extractAscii(frame, 6, 16);
-                if (!model.isEmpty()) {
-                    bankData.model = model;
-                }
+                if (!model.isEmpty()) bankData.model = model;
 
-                String name = extractAscii(frame, 48, 16);
-                if (name.isEmpty()) {
-                    name = extractAscii(frame, 32, 20);
-                }
-                if (!name.isEmpty()) {
-                    bankData.name = name;
-                }
+                // HW Version: bajty 22..29
+                String hw = extractAscii(frame, 22, 8);
+                if (!hw.isEmpty()) bankData.hwVersion = hw;
+
+                // SW Version: bajty 30..37
+                String sw = extractAscii(frame, 30, 8);
+                if (!sw.isEmpty()) bankData.swVersion = sw;
+
+                // Nazwa własna akumulatora: bajty 46..61 (poprawiony offset z 48 na 46!)
+                String name = extractAscii(frame, 46, 16);
+                if (!name.isEmpty()) bankData.name = name;
             } catch (Exception ignored) {}
         }
 
@@ -721,15 +841,25 @@ public class BleBankManager {
         public String getDebugInfo() {
             StringBuilder sb = new StringBuilder();
             sb.append(String.format("=== BANK %d (%s) ===\n", bankIndex + 1, bankData.name.isEmpty() ? macAddress : bankData.name));
-            sb.append(String.format("Status: %s | MAC: %s | Model: %s\n", bankData.status, macAddress, bankData.model));
-            sb.append(String.format("GATT Ready: %b | Last Write: %s | Last Sent: 0x%02X\n", gattReady, lastWriteResult, lastSentCommand));
-            sb.append(String.format("Frames: [0x01]=%d [0x02]=%d [0x03]=%d [other]=%d\n", countFrame01, countFrame02, countFrame03, countOtherFrames));
-            sb.append(String.format("V=%.2f I=%.1f P=%.0f SOC=%d%% delta=%dmV tBat=%.1f tMos=%.1f\n",
+            sb.append(String.format("Status: %s | MAC: %s | Model: %s (HW:%s SW:%s) | Proto: %s\n",
+                    bankData.status, macAddress, bankData.model, bankData.hwVersion, bankData.swVersion, bankData.protocol));
+            sb.append(String.format("GATT Ready: %b | Last Write: %s | Last Sent: 0x%02X | rxBytes: %d\n",
+                    gattReady, lastWriteResult, lastSentCommand, totalRxBytes));
+            sb.append(String.format("Frames: [0x01]=%d [0x02]=%d [0x03]=%d [other]=%d [crcErr]=%d\n",
+                    countFrame01, countFrame02, countFrame03, countOtherFrames, countCrcErrors));
+            sb.append(String.format(Locale.US, "V=%.2fV I=%.2fA P=%.0fW SOC=%d%% delta=%dmV tBat=%.1fC tMos=%.1fC\n",
                     bankData.voltage, bankData.current, bankData.power, bankData.soc, bankData.deltaMv, bankData.tempBattery, bankData.tempMos));
 
             if (countFrame02 > 0) {
-                sb.append("--- OSTATNIA RAMKA 0x02 (TELEMETRIA - HEX) ---\n");
+                sb.append("Cells: ");
+                for (int c = 0; c < 16; c++) {
+                    sb.append(String.format(Locale.US, "%.3f ", bankData.cellVoltages[c]));
+                }
+                sb.append("\n--- OSTATNIA RAMKA 0x02 (TELEMETRIA - HEX) ---\n");
                 sb.append(formatHexDump(lastFrame02));
+            } else if (countFrame01 > 0) {
+                sb.append("--- OSTATNIA RAMKA 0x01 (USTAWIENIA - HEX) ---\n");
+                sb.append(formatHexDump(lastFrame01));
             } else if (countFrame03 > 0) {
                 sb.append("--- OSTATNIA RAMKA 0x03 (DANE URZĄDZENIA - HEX) ---\n");
                 sb.append(formatHexDump(lastFrame03));
